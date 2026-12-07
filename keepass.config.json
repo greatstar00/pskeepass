@@ -1,0 +1,16 @@
+﻿{
+    "VaultPath":  ".\\new_vault.vault",
+    "DllPath":  ".\\System.Data.SQLite.dll",
+    "CertPath":  ".\\certs\\new_vault_cert.pfx.b64",
+    "WordListPath":  ".\\wordlist.txt",
+    "IdleLockMinutes":  5,
+    "ClipboardSeconds":  30,
+    "PasswordExpiryDays":  180,
+    "MaxHistoryPerEntry":  10,
+    "DefaultPasswordLength":  21,
+    "LockOnMinimize":  false,
+    "MinimizeToTray":  true,
+    "IsDarkTheme":  true,
+    "DoubleClickAction":  "CopyPass",
+    "TrashRetentionDays":  30
+}
