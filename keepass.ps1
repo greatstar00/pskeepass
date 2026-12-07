@@ -1,13 +1,37 @@
-﻿Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
+param(
+    [switch]$ShowWindow
+)
 
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+[System.Windows.Forms.Application]::EnableVisualStyles()
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::CatchException)
 [System.Windows.Forms.Application]::add_ThreadException({
         param($sender, $e)
         if ($e.Exception -is [System.Management.Automation.PipelineStoppedException]) { return }
         [System.Windows.Forms.MessageBox]::Show($e.Exception.Message, "Application Error", "OK", "Error") | Out-Null
     })
+
+if (-not $ShowWindow) {
+    Add-Type -Name Window -Namespace Console -MemberDefinition '
+[DllImport("kernel32.dll")]
+public static extern IntPtr GetConsoleWindow();
+[DllImport("user32.dll")]
+public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+'
+    $hideConsoleTimer = New-Object System.Windows.Forms.Timer
+    $hideConsoleTimer.Interval = 9000
+    $hideConsoleTimer.Add_Tick({
+            $hideConsoleTimer.Stop()
+            $hideConsoleTimer.Dispose()
+            $consolePtr = [Console.Window]::GetConsoleWindow()
+            if ($consolePtr -ne [IntPtr]::Zero) {
+                [Console.Window]::ShowWindow($consolePtr, 0) | Out-Null
+            }
+        })
+    $hideConsoleTimer.Start()
+}
 
 $script:mutexCreated = $false
 $script:instanceMutex = New-Object System.Threading.Mutex($true, "Local\MiniPassVault_SingleInstance_Mutex", [ref]$script:mutexCreated)
@@ -108,35 +132,40 @@ function Save-AppConfig {
 }
 
 $script:sqliteLoaded = $false
-function Ensure-SqliteLoaded {
-    if ($script:sqliteLoaded) { return }
-    if (-not (Test-Path $dllPath)) {
-        [System.Windows.Forms.MessageBox]::Show(
-            "SQLite DLL not found at:`n$dllPath`n`nUpdate '$ConfigPath' or switch to an Encrypted File Vault (.vault).",
-            "Missing Dependency",
-            "OK",
-            "Error"
-        ) | Out-Null
-        throw "Missing SQLite DLL."
+$script:sqliteChecked = $false
+$script:sqliteAvailable = $false
+
+function Test-SqliteAvailable {
+    if ($script:sqliteChecked) { return $script:sqliteAvailable }
+    $script:sqliteChecked = $true
+
+    if ([string]::IsNullOrWhiteSpace($dllPath) -or -not (Test-Path -LiteralPath $dllPath)) {
+        $script:sqliteAvailable = $false
+        return $false
     }
+
     $dllDir = Split-Path -Path $dllPath -Parent
     if ($env:PATH -notlike "*$dllDir*") { $env:PATH = "$dllDir;$env:PATH" }
     try {
         Add-Type -Path $dllPath -ErrorAction Stop
         $null = [System.Data.SQLite.SQLiteConnection]
         $script:sqliteLoaded = $true
+        $script:sqliteAvailable = $true
+        return $true
     }
     catch {
-        [System.Windows.Forms.MessageBox]::Show(
-            "Failed to load System.Data.SQLite assembly from:`n$dllPath`n`nError: $($PSItem.Exception.Message)",
-            "Assembly Load Failed",
-            "OK",
-            "Error"
-        ) | Out-Null
-        throw
+        $script:sqliteLoaded = $false
+        $script:sqliteAvailable = $false
+        return $false
     }
 }
 
+function Ensure-SqliteLoaded {
+    if (-not (Test-SqliteAvailable)) {
+        throw "SQLite (.s3db) support is disabled."
+    }
+}
+$null = Test-SqliteAvailable
 function Ensure-VaultDirectories {
     $vDir = Split-Path -Path $VaultPath -Parent
     if ($vDir -and -not (Test-Path $vDir)) { New-Item -ItemType Directory -Path $vDir -Force | Out-Null }
@@ -786,6 +815,15 @@ function Open-EncryptedVaultFile {
 function Initialize-VaultDatabase {
     param([string]$TargetVaultPath)
     $script:vaultMode = Get-VaultModeFromPath -Path $TargetVaultPath
+
+    if ($script:vaultMode -eq "SQLite" -and -not (Test-SqliteAvailable)) {
+        $fallbackPath = [System.IO.Path]::ChangeExtension($TargetVaultPath, ".vault")
+        $script:VaultPath = $fallbackPath
+        $TargetVaultPath = $fallbackPath
+        $script:vaultMode = "File"
+        Save-AppConfig
+    }
+
     if ($null -ne $script:conn) {
         [System.GC]::Collect()
         [System.GC]::WaitForPendingFinalizers()
@@ -963,7 +1001,11 @@ function Invoke-AutoPurgeTrash {
 function Select-VaultFileDialog {
     $sfd = New-Object System.Windows.Forms.SaveFileDialog
     $sfd.Title = "Open Existing or Create New Vault (.vault / .s3db)"
-    $sfd.Filter = "Encrypted File Vault (*.vault)|*.vault|SQLite Vault (*.s3db)|*.s3db|All Files (*.*)|*.*"
+    $sfd.Filter = if ($script:sqliteAvailable) {
+        "Encrypted File Vault (*.vault)|*.vault|SQLite Vault (*.s3db)|*.s3db|All Files (*.*)|*.*"
+    } else {
+        "Encrypted File Vault (*.vault)|*.vault|All Files (*.*)|*.*"
+    }
     $sfd.FilterIndex = if ($script:vaultMode -eq "File") { 1 } else { 2 }
     $sfd.AddExtension = $true
     $sfd.OverwritePrompt = $false
@@ -979,7 +1021,11 @@ function Select-VaultFileDialog {
 function New-VaultFileDialog {
     $sfd = New-Object System.Windows.Forms.SaveFileDialog
     $sfd.Title = "Create New Vault (Choose .vault or .s3db)"
-    $sfd.Filter = "Encrypted File Vault (*.vault)|*.vault|SQLite Vault (*.s3db)|*.s3db|All Files (*.*)|*.*"
+    $sfd.Filter = if ($script:sqliteAvailable) {
+    "Encrypted File Vault (*.vault)|*.vault|SQLite Vault (*.s3db)|*.s3db|All Files (*.*)|*.*"
+    } else {
+        "Encrypted File Vault (*.vault)|*.vault|All Files (*.*)|*.*"
+    }
     $sfd.FilterIndex = 1
     $sfd.AddExtension = $true
     $sfd.OverwritePrompt = $true
@@ -1696,6 +1742,7 @@ $mnuFile = New-Object System.Windows.Forms.ToolStripMenuItem("File")
 $miFileNewVault = $mnuFile.DropDownItems.Add("New Vault... (Ctrl+Shift+N)")
 $miFileSwitch = $mnuFile.DropDownItems.Add("Switch / Open Vault... (Ctrl+O)")
 $miFileMigrate = $mnuFile.DropDownItems.Add("Migrate SQLite (.s3db) to Encrypted File (.vault)...")
+$miFileMigrate.Enabled = $script:sqliteAvailable
 $mnuFile.DropDownItems.Add("-") | Out-Null
 $miFileBackup = $mnuFile.DropDownItems.Add("Export Encrypted Backup...")
 $miFileRestore = $mnuFile.DropDownItems.Add("Restore Encrypted Backup...")
@@ -6405,7 +6452,13 @@ $openSettingsAction = {
     $lblFileLoc = New-Object System.Windows.Forms.Label; $lblFileLoc.Text = "Config File: $ConfigPath"; $lblFileLoc.Font = $uiSmallFont; $lblFileLoc.Location = "16,184"; $lblFileLoc.Size = "475,32"; $lblFileLoc.ForeColor = $t.Muted
 
     $btnBrowseVault.Add_Click({
-            $sfd = New-Object System.Windows.Forms.SaveFileDialog; $sfd.Title = "Select Vault (.vault / .s3db)"; $sfd.Filter = "Encrypted File Vault (*.vault)|*.vault|SQLite Vault (*.s3db)|*.s3db|All Files (*.*)|*.*"; $sfd.OverwritePrompt = $false; $sfd.CheckFileExists = $false
+            $sfd = New-Object System.Windows.Forms.SaveFileDialog; $sfd.Title = "Select Vault (.vault / .s3db)"; 
+            $sfd.Filter = if ($script:sqliteAvailable) {
+                "Encrypted File Vault (*.vault)|*.vault|SQLite Vault (*.s3db)|*.s3db|All Files (*.*)|*.*"
+            } else {
+                "Encrypted File Vault (*.vault)|*.vault|All Files (*.*)|*.*"
+            }
+            $sfd.OverwritePrompt = $false; $sfd.CheckFileExists = $false
             if ($sfd.ShowDialog() -eq "OK") { $txtVPath.Text = ConvertTo-PortableConfigPath -FullPath $sfd.FileName }
         })
     $btnBrowseDll.Add_Click({
