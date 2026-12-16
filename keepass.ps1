@@ -13,13 +13,40 @@ Add-Type -AssemblyName System.Drawing
         [System.Windows.Forms.MessageBox]::Show($e.Exception.Message, "Application Error", "OK", "Error") | Out-Null
     })
 
-if (-not $ShowWindow) {
+if (-not ('Console.Window' -as [type])) {
     Add-Type -Name Window -Namespace Console -MemberDefinition '
 [DllImport("kernel32.dll")]
 public static extern IntPtr GetConsoleWindow();
 [DllImport("user32.dll")]
 public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+[DllImport("user32.dll")]
+public static extern bool IsWindowVisible(IntPtr hWnd);
 '
+}
+
+$toggleConsoleAction = {
+    $consolePtr = [Console.Window]::GetConsoleWindow()
+    if ($consolePtr -eq [IntPtr]::Zero) {
+        [System.Windows.Forms.MessageBox]::Show("No console window is attached to this process.", "Console Window", "OK", "Information") | Out-Null
+        return
+    }
+    if ([Console.Window]::IsWindowVisible($consolePtr)) {
+        [Console.Window]::ShowWindow($consolePtr, 0) | Out-Null # SW_HIDE
+    }
+    else {
+        [Console.Window]::ShowWindow($consolePtr, 5) | Out-Null # SW_SHOW
+    }
+}
+
+$getConsoleMenuLabel = {
+    $consolePtr = [Console.Window]::GetConsoleWindow()
+    if ($consolePtr -ne [IntPtr]::Zero -and [Console.Window]::IsWindowVisible($consolePtr)) {
+        return "Hide Console Window"
+    }
+    return "Show Console Window"
+}
+
+if (-not $ShowWindow) {
     $hideConsoleTimer = New-Object System.Windows.Forms.Timer
     $hideConsoleTimer.Interval = 9000
     $hideConsoleTimer.Add_Tick({
@@ -32,6 +59,7 @@ public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         })
     $hideConsoleTimer.Start()
 }
+write-host "This will be automatically hidden after a few seconds."
 
 $script:mutexCreated = $false
 $script:instanceMutex = New-Object System.Threading.Mutex($true, "Local\MiniPassVault_SingleInstance_Mutex", [ref]$script:mutexCreated)
@@ -79,6 +107,7 @@ if (-not (Test-Path $ConfigPath)) {
         DefaultPasswordLength = 20
         LockOnMinimize        = $false
         MinimizeToTray        = $true
+        MinimizeAfterCopy     = $false
         IsDarkTheme           = $true
         DoubleClickAction     = "CopyPass"
     }
@@ -108,6 +137,7 @@ $MaxHistoryPerEntry = if ($null -ne $config.MaxHistoryPerEntry) { [int]$config.M
 $DefaultPasswordLength = if ($null -ne $config.DefaultPasswordLength) { [int]$config.DefaultPasswordLength } else { 20 }
 $LockOnMinimize = if ($null -ne $config.LockOnMinimize) { [bool]$config.LockOnMinimize }       else { $false }
 $MinimizeToTray = if ($null -ne $config.MinimizeToTray) { [bool]$config.MinimizeToTray }       else { $true }
+$MinimizeAfterCopy = if ($null -ne $config.MinimizeAfterCopy) { [bool]$config.MinimizeAfterCopy }    else { $false }
 $script:isDarkTheme = if ($null -ne $config.IsDarkTheme) { [bool]$config.IsDarkTheme }          else { $true }
 $DoubleClickAction = if (-not [string]::IsNullOrWhiteSpace($config.DoubleClickAction)) { [string]$config.DoubleClickAction } else { "CopyPass" }
 
@@ -124,6 +154,7 @@ function Save-AppConfig {
         DefaultPasswordLength = $DefaultPasswordLength
         LockOnMinimize        = $LockOnMinimize
         MinimizeToTray        = $MinimizeToTray
+        MinimizeAfterCopy     = $MinimizeAfterCopy
         IsDarkTheme           = $script:isDarkTheme
         DoubleClickAction     = $DoubleClickAction
         TrashRetentionDays    = $TrashRetentionDays
@@ -763,7 +794,6 @@ function Open-EncryptedVaultFile {
     $storedTag = New-Object byte[] 32
     $cipherLen = $fileBytes.Length - 64
     $cipher = New-Object byte[] $cipherLen
-
     [Buffer]::BlockCopy($fileBytes, 0, $salt, 0, 16)
     [Buffer]::BlockCopy($fileBytes, 16, $iv, 0, 16)
     [Buffer]::BlockCopy($fileBytes, 32, $storedTag, 0, 32)
@@ -951,7 +981,6 @@ CREATE TABLE IF NOT EXISTS entry_attachments (
 function Invoke-AutoPurgeTrash {
     if ($TrashRetentionDays -le 0) { return 0 }
     $cutoffUtc = [DateTime]::UtcNow.AddDays(-$TrashRetentionDays)
-
     if ($script:vaultMode -eq "File") {
         if ($null -eq $script:vaultStore) { return 0 }
         $removed = 0
@@ -1748,6 +1777,7 @@ $miFileBackup = $mnuFile.DropDownItems.Add("Export Encrypted Backup...")
 $miFileRestore = $mnuFile.DropDownItems.Add("Restore Encrypted Backup...")
 $mnuFile.DropDownItems.Add("-") | Out-Null
 $miFileImportCsv = $mnuFile.DropDownItems.Add("Import from CSV (Chrome / Bitwarden / KeePass)...")
+$miFileImportXml = $mnuFile.DropDownItems.Add("Import from KeePass XML (.xml)...")
 $miFileExportCsv = $mnuFile.DropDownItems.Add("Export to CSV (Unencrypted)...")
 $mnuFile.DropDownItems.Add("-") | Out-Null
 $miFileTray = $mnuFile.DropDownItems.Add("Minimize to Tray & Lock (Ctrl+M)")
@@ -1799,7 +1829,13 @@ $mnuTools.DropDownItems.Add("-") | Out-Null
 $miToolMaster = $mnuTools.DropDownItems.Add("Change Master Password...")
 $miToolSettings = $mnuTools.DropDownItems.Add("Settings...")
 $mnuTools.DropDownItems.Add("-") | Out-Null
+$miToolConsole = $mnuTools.DropDownItems.Add("Show Console Window")
 $miToolTuneup = $mnuTools.DropDownItems.Add("Compact & Purge Vault (Tuneup)")
+
+$miToolConsole.Add_Click($toggleConsoleAction)
+$mnuTools.Add_DropDownOpening({
+        $miToolConsole.Text = (& $getConsoleMenuLabel)
+    })
 
 $mnuView = New-Object System.Windows.Forms.ToolStripMenuItem("View")
 $miViewExpired = New-Object System.Windows.Forms.ToolStripMenuItem("Filter: Old Passwords (>${PasswordExpiryDays}d)")
@@ -1860,7 +1896,6 @@ $lblSearchIcon.Font = $uiSmallFont
 $lblSearchIcon.Location = New-Object System.Drawing.Point(10, 7)
 $lblSearchIcon.Size = New-Object System.Drawing.Size(44, 16)
 $searchBoxWrap.Controls.Add($lblSearchIcon)
-
 $txtSearch = New-Object System.Windows.Forms.TextBox
 $txtSearch.Location = New-Object System.Drawing.Point(56, 5)
 $txtSearch.Size = New-Object System.Drawing.Size(204, 20)
@@ -2035,7 +2070,6 @@ $treeGroups.Add_DrawNode({
                 $g.DrawLine($dotPen, $vx, $e.Bounds.Top, $vx, $e.Bounds.Bottom)
             }
         }
-
         $indentX = 8 + ($node.Level * $step)
         $centerX = $indentX + 5
         $topY = if ($node.Level -eq 0 -and $null -eq $node.PrevNode) { $midY } else { $e.Bounds.Top }
@@ -2161,6 +2195,7 @@ $lblInspTotp.Add_Click({
             $clipTimer.Stop()
             $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
             $clipTimer.Start()
+            & $invokePostCopyMinimize
         }
     })
 $pnlCopyGroup = New-Object System.Windows.Forms.Panel
@@ -2796,7 +2831,6 @@ function Move-GroupToTarget {
                     })
             }
             $r.Close()
-
             $ordered = @($siblings | Sort-Object -Property @{ Expression = "SortOrder"; Ascending = $true }, @{ Expression = "Name"; Ascending = $true })
             $finalList = New-Object System.Collections.Generic.List[PSCustomObject]
             $draggedItem = $null
@@ -3177,11 +3211,11 @@ function Update-Grid {
             if (-not ($isReused -or $isWeak)) { continue }
         }
         if (-not $isSearching -or
-            $item.Title -like "$Filter" -or
-            $item.User -like "$Filter" -or
-            $item.URL -like "$Filter" -or
-            $item.Notes -like "$Filter" -or
-            $item.Group -like "$Filter") {
+            $item.Title -like "*$Filter*" -or
+            $item.User -like "*$Filter*" -or
+            $item.URL -like "*$Filter*" -or
+            $item.Notes -like "*$Filter*" -or
+            $item.Group -like "*$Filter*") {
             $rows += $item
         }
     }
@@ -3228,7 +3262,7 @@ function Update-Grid {
             $row.Cells["Pin"].Style.ForeColor = $t.AccentText
         }
         $ageText = [string]$row.Cells["Age"].Value
-        if ($ageText -like "(Old)") {
+        if ($ageText -like "*(Old)*") {
             $row.Cells["Age"].Style.ForeColor = [System.Drawing.Color]::Crimson
             $row.Cells["Age"].Style.BackColor = [System.Drawing.Color]::FromArgb(255, 240, 240)
         }
@@ -3667,7 +3701,7 @@ function Show-AttachmentPreviewDialog {
             $sfd = New-Object System.Windows.Forms.SaveFileDialog
             $sfd.Title = "Save Attachment"
             $sfd.FileName = $FileName
-            $sfd.Filter = "All Files (.)|."
+            $sfd.Filter = "All Files (*.*)|*.*"
             if ($sfd.ShowDialog() -eq "OK") {
                 [System.IO.File]::WriteAllBytes($sfd.FileName, $FileBytes)
                 $statusLabel.Text = "Saved attachment '$FileName'."
@@ -3777,7 +3811,6 @@ function Show-FieldPairDialog {
         }
         return $true
     }
-
     if ($fDlg.ShowDialog() -eq "OK") {
         $resObj = [PSCustomObject]@{
             Name  = $txtFn.Text.Trim()
@@ -3960,13 +3993,11 @@ function Show-EntryDialog {
     $btnShow = New-Object System.Windows.Forms.Button; $btnShow.Text = "Show"; $btnShow.Location = "348,106"; $btnShow.Size = "54,26"
     Style-DialogButton -Btn $btnShow -Role "Default"
     $btnShow.Add_Click({
-            $txtP.UseSystemPasswordChar = -not $txtP.UseSystemPasswordChar
-            $btnShow.Text = if ($txtP.UseSystemPasswordChar) { "Show" } else { "Hide" }
-        })
-
-    $btnGen = New-Object System.Windows.Forms.Button; $btnGen.Text = "Generate"; $btnGen.Location = "407,106"; $btnGen.Size = "75,26"
-    Style-DialogButton -Btn $btnGen -Role "Subtle"
-
+		$txtP.UseSystemPasswordChar = -not $txtP.UseSystemPasswordChar
+		$btnShow.Text = if ($txtP.UseSystemPasswordChar) { "Show" } else { "Hide" }
+	})
+	$btnGen = New-Object System.Windows.Forms.Button; $btnGen.Text = "Generate"; $btnGen.Location = "407,106"; $btnGen.Size = "75,26"
+	Style-DialogButton -Btn $btnGen -Role "Subtle"
     $lblStrengthTitle = New-Object System.Windows.Forms.Label; $lblStrengthTitle.Text = "Strength:"; $lblStrengthTitle.Location = "10,137"; $lblStrengthTitle.Size = "78,18"; $lblStrengthTitle.ForeColor = $t.Muted
     $pnlStrengthBg = New-Object System.Windows.Forms.Panel; $pnlStrengthBg.Location = "92,140"; $pnlStrengthBg.Size = "250,10"; $pnlStrengthBg.BackColor = $t.Border
     Set-RoundedRegion -Ctrl $pnlStrengthBg -Radius 5
@@ -4127,7 +4158,7 @@ function Show-EntryDialog {
     $btnAddAtt.Add_Click({
             $ofd = New-Object System.Windows.Forms.OpenFileDialog
             $ofd.Title = "Attach File (Max 100 KB)"
-            $ofd.Filter = "All Files (.)|."
+            $ofd.Filter = "All Files (*.*)|*.*"
             $ofd.Multiselect = $true
             if ($ofd.ShowDialog() -ne "OK") { return }
             $maxBytes = 102400
@@ -4160,7 +4191,7 @@ function Show-EntryDialog {
             $sfd = New-Object System.Windows.Forms.SaveFileDialog
             $sfd.Title = "Save Attachment"
             $sfd.FileName = $sel.Text
-            $sfd.Filter = "All Files (.)|."
+            $sfd.Filter = "All Files (*.*)|*.*"
             if ($sfd.ShowDialog() -eq "OK") {
                 [System.IO.File]::WriteAllBytes($sfd.FileName, [byte[]]$sel.Tag)
                 $statusLabel.Text = "Saved attachment '$($sel.Text)'."
@@ -4196,7 +4227,7 @@ function Show-EntryDialog {
     $dlg.Controls.AddRange(@($btnHistory, $btnSave, $btnCan))
     $dlg.AcceptButton = $btnSave
     $dlg.CancelButton = $btnCan
-    Register-UnsavedCloseGuard -Form $dlg -SaveButton $btnSave -PromptTitle "Unsaved Entry" -PromptMessage "You have unsaved changes to this entry.nnSave changes before closing?" -IsDirtyScript { $script:entryDirty } -ValidateScript {
+    Register-UnsavedCloseGuard -Form $dlg -SaveButton $btnSave -PromptTitle "Unsaved Entry" -PromptMessage "You have unsaved changes to this entry.`n`nSave changes before closing?" -IsDirtyScript { $script:entryDirty } -ValidateScript {
         if ([string]::IsNullOrWhiteSpace($txtT.Text) -or [string]::IsNullOrWhiteSpace($txtP.Text)) {
             [System.Windows.Forms.MessageBox]::Show("Title and Password are required.", "Missing Fields", "OK", "Warning") | Out-Null
             return $false
@@ -4254,23 +4285,23 @@ function Show-EntryDialog {
                 $script:vaultStore.entries.Add([PSCustomObject]@{
                         id           = $newId
                         group_id     = $gidRaw
-                        title        = (Protect-FieldBox -PlainText $txtT.Text.Trim() -Key $script:aesKey)
-                        username     = (Protect-FieldBox -PlainText $txtU.Text.Trim() -Key $script:aesKey)
-                        password     = (Protect-FieldBox -PlainText $txtP.Text -Key $script:aesKey)
-                        url          = (Protect-FieldBox -PlainText $txtUrl.Text.Trim() -Key $script:aesKey)
-                        totp         = (Protect-FieldBox -PlainText $txtTotp.Text.Trim() -Key $script:aesKey)
-                        notes        = (Protect-FieldBox -PlainText $txtN.Text.Trim() -Key $script:aesKey)
-                        updated_at   = $nowIso
-                        is_pinned    = 0
-                        deleted_at   = $null
-                        history      = @()
-                        extra_fields = $newFields
-                        attachments  = $newAtts
-                    })
-            }
-            Save-EncryptedVaultFile
-        }
-        else {
+						title        = (Protect-FieldBox -PlainText $txtT.Text.Trim() -Key $script:aesKey)
+						username     = (Protect-FieldBox -PlainText $txtU.Text.Trim() -Key $script:aesKey)
+						password     = (Protect-FieldBox -PlainText $txtP.Text -Key $script:aesKey)
+						url          = (Protect-FieldBox -PlainText $txtUrl.Text.Trim() -Key $script:aesKey)
+						totp         = (Protect-FieldBox -PlainText $txtTotp.Text.Trim() -Key $script:aesKey)
+						notes        = (Protect-FieldBox -PlainText $txtN.Text.Trim() -Key $script:aesKey)
+						updated_at   = $nowIso
+						is_pinned    = 0
+						deleted_at   = $null
+						history      = @()
+						extra_fields = $newFields
+						attachments  = $newAtts
+				})
+			}
+			Save-EncryptedVaultFile
+		}
+		else {
             $gidVal = if ($null -eq $gidRaw) { [DBNull]::Value } else { $gidRaw }
             $encT = Protect-Secret -PlainText $txtT.Text.Trim()    -Key $script:aesKey
             $encU = Protect-Secret -PlainText $txtU.Text.Trim()    -Key $script:aesKey
@@ -4637,7 +4668,7 @@ function Show-QuickViewDialog {
                 $sfd = New-Object System.Windows.Forms.SaveFileDialog
                 $sfd.Title = "Save Attachment"
                 $sfd.FileName = $sel.Text
-                $sfd.Filter = "All Files (.)|."
+                $sfd.Filter = "All Files (*.*)|*.*"
                 if ($sfd.ShowDialog() -eq "OK") {
                     [System.IO.File]::WriteAllBytes($sfd.FileName, [byte[]]$sel.Tag)
                     $statusLabel.Text = "Saved attachment '$($sel.Text)'."
@@ -4845,6 +4876,14 @@ SELECT last_insert_rowid();
         $r.Close()
     }
 }
+$script:skipTrayOnNextMinimize = $false
+$invokePostCopyMinimize = {
+    if ($MinimizeAfterCopy) {
+        $script:skipTrayOnNextMinimize = $true
+        $mainForm.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+    }
+}
+
 $copyPasswordAction = {
     if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
     if ($grid.SelectedRows.Count -eq 0) { return }
@@ -4862,6 +4901,7 @@ $copyPasswordAction = {
             $clipTimer.Stop()
             $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
             $clipTimer.Start()
+            & $invokePostCopyMinimize
         }
         return
     }
@@ -4878,6 +4918,7 @@ $copyPasswordAction = {
         $clipTimer.Stop()
         $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
         $clipTimer.Start()
+        & $invokePostCopyMinimize
     }
     $r.Close()
 }
@@ -4902,6 +4943,7 @@ $copyUsernameAction = {
                 $clipTimer.Stop()
                 $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
                 $clipTimer.Start()
+                & $invokePostCopyMinimize
             }
             $username = $null
         }
@@ -4923,11 +4965,13 @@ $copyUsernameAction = {
             $clipTimer.Stop()
             $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
             $clipTimer.Start()
+            & $invokePostCopyMinimize
         }
         $username = $null
     }
     $r.Close()
 }
+
 
 $copyTotpAction = {
     if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
@@ -4953,6 +4997,7 @@ $copyTotpAction = {
                 $clipTimer.Stop()
                 $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
                 $clipTimer.Start()
+                & $invokePostCopyMinimize
             }
         }
         $secretVal = $null
@@ -4979,6 +5024,7 @@ $copyTotpAction = {
                 $clipTimer.Stop()
                 $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
                 $clipTimer.Start()
+                & $invokePostCopyMinimize
             }
         }
         $secretVal = $null
@@ -5057,7 +5103,6 @@ function Show-TotpPopup {
     $btnCopyNow.Location = New-Object System.Drawing.Point(68, 156)
     $btnCopyNow.Size = New-Object System.Drawing.Size(102, 32)
     Style-DialogButton -Btn $btnCopyNow -Role "Primary"
-
     $btnCloseTotp = New-Object System.Windows.Forms.Button
     $btnCloseTotp.Text = "Close"
     $btnCloseTotp.Location = New-Object System.Drawing.Point(178, 156)
@@ -5342,7 +5387,6 @@ $restoreEntryAction = {
     Update-Grid -Filter $txtSearch.Text
     $statusLabel.Text = "Restored '$title' from Recycle Bin."
 }
-
 $emptyRecycleBinAction = {
     $trashIds = New-Object System.Collections.Generic.List[int]
     if ($script:vaultMode -eq "File") {
@@ -5565,7 +5609,7 @@ $migrateS3dbToVaultAction = {
         [Array]::Clear($srcKey, 0, $srcKey.Length)
         [Array]::Clear($newKey, 0, $newKey.Length)
         $openNow = [System.Windows.Forms.MessageBox]::Show(
-            "Migrated $($entList.Count) entries and $($grpList.Count) groups to:n$($sfd.FileName)n`nSwitch to the new .vault file now?",
+            "Migrated $($entList.Count) entries and $($grpList.Count) groups to:`n$($sfd.FileName)`n`nSwitch to the new .vault file now?",
             "Migration Complete",
             "YesNo",
             "Information"
@@ -6027,10 +6071,10 @@ ENCRYPTION & VAULT STORAGE
 
 SYSTEM TRAY LOCK VS. REGULAR MINIMIZE
 • Clicking 'Tray' (or pressing Ctrl+M) wipes encryption keys and decrypted data from memory, locks the vault, and hides the window to the system tray padlock icon.
-• When MinimizeToTray is enabled (default), clicking the window's 'X' close button also locks and hides the vault to the system tray; use File -> Exit or right-click the tray icon -> Exit to close the application completely.
+• When MinimizeToTray is enabled (default), minimizing the window also locks and hides the vault to the system tray; enable MinimizeAfterCopy in Settings to minimize to the taskbar without locking after copying credentials.
 
 PORTABLE CONFIGURATION (keepass.config.json)
-• Open Tools -> Settings to customize IdleLockMinutes, ClipboardSeconds, PasswordExpiryDays, TrashRetentionDays, MaxHistoryPerEntry, DefaultPasswordLength, DoubleClickAction, IsDarkTheme, and portable relative file paths.
+• Open Tools -> Settings to customize IdleLockMinutes, ClipboardSeconds, PasswordExpiryDays, TrashRetentionDays, MaxHistoryPerEntry, DefaultPasswordLength, DoubleClickAction, MinimizeAfterCopy, IsDarkTheme, and portable relative file paths.
 "@
     $tabSecurity.Controls.Add($txtSecurity)
 
@@ -6046,7 +6090,6 @@ PORTABLE CONFIGURATION (keepass.config.json)
     [void]$guideForm.ShowDialog()
     $guideForm.Dispose()
 }
-
 function Show-AboutDialog {
     $t = Get-Theme
 
@@ -6312,7 +6355,7 @@ function Show-PasswordGeneratorDialog {
     Style-DialogButton -Btn $btnCopyAll -Role "Default"
     $btnCopyAll.Add_Click({
             if ($lvGen.Items.Count -eq 0) { return }
-            $allPw = @($lvGen.Items | ForEach-Object { $PSItem.SubItems.Item(1).Text }) -join "rn"
+            $allPw = @($lvGen.Items | ForEach-Object { $PSItem.SubItems.Item(1).Text }) -join "`r`n"
             [System.Windows.Forms.Clipboard]::SetText($allPw)
             $statusLabel.Text = "Copied all $($lvGen.Items.Count) generated passwords (clears in ${ClipboardSecs}s)..."
             $clipTimer.Stop()
@@ -6350,7 +6393,7 @@ $openSettingsAction = {
 
     $cfgForm = New-Object System.Windows.Forms.Form
     $cfgForm.Text = "Settings - keepass.config.json"
-    $cfgForm.Size = New-Object System.Drawing.Size(560, 445)
+    $cfgForm.Size = New-Object System.Drawing.Size(560, 470)
     $cfgForm.StartPosition = "CenterParent"
     $cfgForm.FormBorderStyle = "FixedDialog"
     $cfgForm.MaximizeBox = $false
@@ -6381,7 +6424,7 @@ $openSettingsAction = {
 
     $tabs = New-Object System.Windows.Forms.TabControl
     $tabs.Location = "16,50"
-    $tabs.Size = "514,295"
+    $tabs.Size = "514,320"
     $tabs.Font = $uiFont
 
     $tabSecurity = New-Object System.Windows.Forms.TabPage("Security, Generator & UI")
@@ -6424,13 +6467,14 @@ $openSettingsAction = {
 
     $chkLockMin = New-Object System.Windows.Forms.CheckBox; $chkLockMin.Text = "LockOnMinimize (lock vault when minimized)"; $chkLockMin.Location = "16,198"; $chkLockMin.Size = "440,22"; $chkLockMin.Checked = $LockOnMinimize; $chkLockMin.ForeColor = $t.Text
     $chkTrayMin = New-Object System.Windows.Forms.CheckBox; $chkTrayMin.Text = "MinimizeToTray (hide window to system tray icon when minimized)"; $chkTrayMin.Location = "16,226"; $chkTrayMin.Size = "460,22"; $chkTrayMin.Checked = $MinimizeToTray; $chkTrayMin.ForeColor = $t.Text
+    $chkMinAfterCopy = New-Object System.Windows.Forms.CheckBox; $chkMinAfterCopy.Text = "MinimizeAfterCopy (minimize to taskbar after copying User, Pass, or 2FA)"; $chkMinAfterCopy.Location = "16,254"; $chkMinAfterCopy.Size = "475,22"; $chkMinAfterCopy.Checked = $MinimizeAfterCopy; $chkMinAfterCopy.ForeColor = $t.Text
 
     $tabSecurity.Controls.AddRange(@(
             $lblIdle, $numIdle, $lblClip, $numClip,
             $lblExp, $numExp, $lblHist, $numHist,
             $lblDefLen, $numDefLen, $lblTrashRet, $numTrashRet,
             $lblDbl, $cmbDbl, $lblThm, $cmbThm,
-            $chkLockMin, $chkTrayMin
+            $chkLockMin, $chkTrayMin, $chkMinAfterCopy
         ))
 
     $lblVPath = New-Object System.Windows.Forms.Label; $lblVPath.Text = "VaultPath:"; $lblVPath.Location = "16,22"; $lblVPath.Size = "95,20"; $lblVPath.ForeColor = $t.Muted
@@ -6448,7 +6492,6 @@ $openSettingsAction = {
     $lblWPath = New-Object System.Windows.Forms.Label; $lblWPath.Text = "WordListPath:"; $lblWPath.Location = "16,142"; $lblWPath.Size = "95,20"; $lblWPath.ForeColor = $t.Muted
     $txtWPath = New-Object System.Windows.Forms.TextBox; $txtWPath.Location = "115,139"; $txtWPath.Size = "300,24"; $txtWPath.BorderStyle = "FixedSingle"; $txtWPath.BackColor = $t.Bg; $txtWPath.ForeColor = $t.Text; $txtWPath.Text = (ConvertTo-PortableConfigPath -FullPath $WordListPath)
     $btnBrowseWords = New-Object System.Windows.Forms.Button; $btnBrowseWords.Text = "Browse"; $btnBrowseWords.Location = "421,138"; $btnBrowseWords.Size = "70,26"; Style-DialogButton -Btn $btnBrowseWords -Role "Default"
-
     $lblFileLoc = New-Object System.Windows.Forms.Label; $lblFileLoc.Text = "Config File: $ConfigPath"; $lblFileLoc.Font = $uiSmallFont; $lblFileLoc.Location = "16,184"; $lblFileLoc.Size = "475,32"; $lblFileLoc.ForeColor = $t.Muted
 
     $btnBrowseVault.Add_Click({
@@ -6462,15 +6505,15 @@ $openSettingsAction = {
             if ($sfd.ShowDialog() -eq "OK") { $txtVPath.Text = ConvertTo-PortableConfigPath -FullPath $sfd.FileName }
         })
     $btnBrowseDll.Add_Click({
-            $ofd = New-Object System.Windows.Forms.OpenFileDialog; $ofd.Title = "Select System.Data.SQLite.dll"; $ofd.Filter = "DLL Files (.dll)|.dll|All Files (.)|."
+            $ofd = New-Object System.Windows.Forms.OpenFileDialog; $ofd.Title = "Select System.Data.SQLite.dll"; $ofd.Filter = "DLL Files (*.dll)|*.dll|All Files (*.*)|*.*"
             if ($ofd.ShowDialog() -eq "OK") { $txtDPath.Text = ConvertTo-PortableConfigPath -FullPath $ofd.FileName }
         })
     $btnBrowseCert.Add_Click({
-            $sfd = New-Object System.Windows.Forms.SaveFileDialog; $sfd.Title = "Select Certificate File (.pfx.b64)"; $sfd.Filter = "Base64 PFX (.b64)|.b64|All Files (.)|."; $sfd.OverwritePrompt = $false; $sfd.CheckFileExists = $false
+            $sfd = New-Object System.Windows.Forms.SaveFileDialog; $sfd.Title = "Select Certificate File (.pfx.b64)"; $sfd.Filter = "Base64 PFX (*.b64)|*.b64|All Files (*.*)|*.*"; $sfd.OverwritePrompt = $false; $sfd.CheckFileExists = $false
             if ($sfd.ShowDialog() -eq "OK") { $txtCPath.Text = ConvertTo-PortableConfigPath -FullPath $sfd.FileName }
         })
     $btnBrowseWords.Add_Click({
-            $ofd = New-Object System.Windows.Forms.OpenFileDialog; $ofd.Title = "Select Wordlist File (.txt)"; $ofd.Filter = "Text Files (.txt)|.txt|All Files (.)|."
+            $ofd = New-Object System.Windows.Forms.OpenFileDialog; $ofd.Title = "Select Wordlist File (.txt)"; $ofd.Filter = "Text Files (*.txt)|*.txt|All Files (*.*)|*.*"
             if ($ofd.ShowDialog() -eq "OK") { $txtWPath.Text = ConvertTo-PortableConfigPath -FullPath $ofd.FileName }
         })
     $tabPaths.Controls.AddRange(@(
@@ -6487,17 +6530,18 @@ $openSettingsAction = {
     $cmbThm.Add_SelectedIndexChanged($markCfgDirty)
     $chkLockMin.Add_CheckedChanged($markCfgDirty)
     $chkTrayMin.Add_CheckedChanged($markCfgDirty)
+    $chkMinAfterCopy.Add_CheckedChanged($markCfgDirty)
     foreach ($txtCtrl in @($txtVPath, $txtDPath, $txtCPath, $txtWPath)) {
         $txtCtrl.Add_TextChanged($markCfgDirty)
     }
-    $btnSaveCfg = New-Object System.Windows.Forms.Button; $btnSaveCfg.Text = "Save Config"; $btnSaveCfg.Location = "348,358"; $btnSaveCfg.Size = "98,32"; $btnSaveCfg.DialogResult = "OK"
+    $btnSaveCfg = New-Object System.Windows.Forms.Button; $btnSaveCfg.Text = "Save Config"; $btnSaveCfg.Location = "348,378"; $btnSaveCfg.Size = "98,32"; $btnSaveCfg.DialogResult = "OK"
     Style-DialogButton -Btn $btnSaveCfg -Role "Primary"
-    $btnCanCfg = New-Object System.Windows.Forms.Button; $btnCanCfg.Text = "Cancel"; $btnCanCfg.Location = "452,358"; $btnCanCfg.Size = "78,32"; $btnCanCfg.DialogResult = "Cancel"
+    $btnCanCfg = New-Object System.Windows.Forms.Button; $btnCanCfg.Text = "Cancel"; $btnCanCfg.Location = "452,378"; $btnCanCfg.Size = "78,32"; $btnCanCfg.DialogResult = "Cancel"
     Style-DialogButton -Btn $btnCanCfg -Role "Default"
     $cfgForm.Controls.AddRange(@($btnSaveCfg, $btnCanCfg))
     $cfgForm.AcceptButton = $btnSaveCfg
     $cfgForm.CancelButton = $btnCanCfg
-    Register-UnsavedCloseGuard -Form $cfgForm -SaveButton $btnSaveCfg -PromptTitle "Unsaved Settings" -PromptMessage "You have unsaved configuration changes.nnSave changes before closing?" -IsDirtyScript { $script:cfgDirty } -ValidateScript {
+    Register-UnsavedCloseGuard -Form $cfgForm -SaveButton $btnSaveCfg -PromptTitle "Unsaved Settings" -PromptMessage "You have unsaved configuration changes.`n`nSave changes before closing?" -IsDirtyScript { $script:cfgDirty } -ValidateScript {
         if ([string]::IsNullOrWhiteSpace($txtVPath.Text) -or [string]::IsNullOrWhiteSpace($txtDPath.Text) -or [string]::IsNullOrWhiteSpace($txtCPath.Text)) {
             [System.Windows.Forms.MessageBox]::Show("VaultPath, DllPath, and CertPath cannot be empty.", "Invalid Configuration", "OK", "Warning") | Out-Null
             return $false
@@ -6523,6 +6567,7 @@ $openSettingsAction = {
         $script:DefaultPasswordLength = [int]$numDefLen.Value
         $script:LockOnMinimize = $chkLockMin.Checked
         $script:MinimizeToTray = $chkTrayMin.Checked
+        $script:MinimizeAfterCopy = $chkMinAfterCopy.Checked
         $script:isDarkTheme = ($cmbThm.SelectedIndex -eq 0)
         $script:DoubleClickAction = [string]$cmbDbl.SelectedItem
         Save-AppConfig
@@ -6536,7 +6581,7 @@ $openSettingsAction = {
         Update-Grid -Filter $txtSearch.Text
         if ($corePathsChanged) {
             $statusLabel.Text = "Saved keepass.config.json. Restart keepass.ps1 to apply updated database/DLL paths."
-            [System.Windows.Forms.MessageBox]::Show("Saved changes to keepass.config.json.nnRestart keepass.ps1 to apply updated VaultPath, DllPath, or CertPath.", "Restart Recommended", "OK", "Information") | Out-Null
+            [System.Windows.Forms.MessageBox]::Show("Saved changes to keepass.config.json.`n`nRestart keepass.ps1 to apply updated VaultPath, DllPath, or CertPath.", "Restart Recommended", "OK", "Information") | Out-Null
         }
         else {
             $statusLabel.Text = "Saved keepass.config.json."
@@ -6547,7 +6592,7 @@ $openSettingsAction = {
 $backupVaultAction = {
     $sfd = New-Object System.Windows.Forms.SaveFileDialog
     $sfd.Title = "Export Encrypted JSON Backup"
-    $sfd.Filter = "Encrypted Backup (.bak)|.bak|All Files (.)|."
+    $sfd.Filter = "Encrypted Backup (*.bak)|*.bak|All Files (*.*)|*.*"
     $sfd.FileName = "vault_backup_$(Get-Date -Format 'yyyyMMdd_HHmmss').bak"
     if ($sfd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
     $bakPass = Show-TextPromptDialog -Title "Backup Encryption Password" -LabelText "Enter a password to encrypt this backup file:" -IsPassword $true
@@ -6800,7 +6845,6 @@ $restoreVaultAction = {
         $statusLabel.Text = "Restored $($data.entries.Count) entries and $($data.groups.Count) groups from backup."
         return
     }
-
     $tx = $script:conn.BeginTransaction()
     try {
         if ($modeChoice -eq [System.Windows.Forms.DialogResult]::No) {
@@ -6973,19 +7017,20 @@ $changeMasterAction = {
     $cpForm.Controls.AddRange(@($lblCur, $txtCur, $lblNew, $txtNew, $lblCnf, $txtCnf, $btnOk, $btnCan))
     $cpForm.AcceptButton = $btnOk
     $cpForm.CancelButton = $btnCan
-    Register-UnsavedCloseGuard -Form $cpForm -SaveButton $btnOk -PromptTitle "Unsaved Password Change"
-    -PromptMessage "You have entered password changes that have not been applied.nnRe-encrypt vault with the new password before closing?" -IsDirtyScript { (-not [string]::IsNullOrEmpty($txtCur.Text) -or -not [string]::IsNullOrEmpty($txtNew.Text) -or -not [string]::IsNullOrEmpty($txtCnf.Text)) }
-    -ValidateScript {
-        if ([string]::IsNullOrWhiteSpace($txtNew.Text)) {
-            [System.Windows.Forms.MessageBox]::Show("New password cannot be empty.", "Invalid Input", "OK", "Warning") | Out-Null
-            return $false
+    Register-UnsavedCloseGuard -Form $cpForm -SaveButton $btnOk -PromptTitle "Unsaved Password Change" `
+        -PromptMessage "You have entered password changes that have not been applied.`n`nRe-encrypt vault with the new password before closing?" `
+        -IsDirtyScript { (-not [string]::IsNullOrEmpty($txtCur.Text) -or -not [string]::IsNullOrEmpty($txtNew.Text) -or -not [string]::IsNullOrEmpty($txtCnf.Text)) } `
+        -ValidateScript {
+            if ([string]::IsNullOrWhiteSpace($txtNew.Text)) {
+                [System.Windows.Forms.MessageBox]::Show("New password cannot be empty.", "Invalid Input", "OK", "Warning") | Out-Null
+                return $false
+            }
+            if ($txtNew.Text -ne $txtCnf.Text) {
+                [System.Windows.Forms.MessageBox]::Show("New passwords do not match.", "Mismatch", "OK", "Warning") | Out-Null
+                return $false
+            }
+            return $true
         }
-        if ($txtNew.Text -ne $txtCnf.Text) {
-            [System.Windows.Forms.MessageBox]::Show("New passwords do not match.", "Mismatch", "OK", "Warning") | Out-Null
-            return $false
-        }
-        return $true
-    }
     if ($cpForm.ShowDialog() -ne "OK") {
         $txtCur.Clear()
         $txtNew.Clear()
@@ -7287,6 +7332,204 @@ $tuneupVaultAction = {
     $afterKB = [math]::Round($fileInfo.Length / 1KB, 2)
     $statusLabel.Text = "Tuneup complete: $beforeKB KB -> $afterKB KB (deleted traces purged)."
 }
+$importKeePassXmlAction = {
+    $ofd = New-Object System.Windows.Forms.OpenFileDialog
+    $ofd.Title = "Import Passwords from KeePass XML (2.x)"
+    $ofd.Filter = "KeePass XML Files (*.xml)|*.xml|All Files (*.*)|*.*"
+    if ($ofd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+
+    try {
+        [xml]$xmlDoc = Get-Content -Path $ofd.FileName -Raw -Encoding UTF8
+    }
+    catch {
+        [System.Windows.Forms.MessageBox]::Show("Failed to parse KeePass XML file.`n$($PSItem.Exception.Message)", "XML Import Error", "OK", "Error") | Out-Null
+        return
+    }
+
+    $rootGroup = $xmlDoc.KeePassFile.Root.Group
+    if ($null -eq $rootGroup) {
+        [System.Windows.Forms.MessageBox]::Show("No <KeePassFile><Root><Group> structure found in XML.", "Invalid KeePass XML", "OK", "Warning") | Out-Null
+        return
+    }
+
+    $script:xmlImportedEntries = 0
+    $script:xmlImportedGroups  = 0
+    $nowIso = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss")
+
+    function Import-KeePassXmlGroupNode {
+        param(
+            [System.Xml.XmlElement]$GroupNode,
+            [object]$ParentGroupId,
+            [bool]$IsRootContainer = $false
+        )
+
+        $currentGroupId = $ParentGroupId
+        $rawGrpName = [string]$GroupNode.Name
+
+        # Skip creating a wrapper folder for KeePass's top-level root container or Recycle Bin
+        if (-not $IsRootContainer -and -not [string]::IsNullOrWhiteSpace($rawGrpName)) {
+            if ($rawGrpName -eq "Recycle Bin" -or $rawGrpName -eq "Backup") { return }
+
+            $cleanName = ($rawGrpName -replace '[^a-zA-Z0-9 _\-&\(\)]', ' ' -replace '\s+', ' ').Trim()
+            if ([string]::IsNullOrWhiteSpace($cleanName)) { $cleanName = "Imported Group" }
+            if ($cleanName.Length -gt 60) { $cleanName = $cleanName.Substring(0, 60).Trim() }
+
+            # Reuse existing group under same parent if present
+            $existingId = $null
+            foreach ($gid in $script:groupNameMap.Keys) {
+                $pMatch = (($null -eq $ParentGroupId -and $null -eq $script:groupParentMap[$gid]) -or
+                           ($null -ne $ParentGroupId -and $null -ne $script:groupParentMap[$gid] -and [int]$ParentGroupId -eq [int]$script:groupParentMap[$gid]))
+                if ($pMatch -and $script:groupNameMap[$gid].Equals($cleanName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $existingId = [int]$gid
+                    break
+                }
+            }
+
+            if ($null -ne $existingId) {
+                $currentGroupId = $existingId
+            }
+            else {
+                if ($script:vaultMode -eq "File") {
+                    $newGid = [int]$script:vaultStore.nextGroupId
+                    $script:vaultStore.nextGroupId = $newGid + 1
+                    $script:vaultStore.groups.Add([PSCustomObject]@{
+                        id         = $newGid
+                        parent_id  = $ParentGroupId
+                        name       = (Protect-FieldBox -PlainText $cleanName -Key $script:aesKey)
+                        sort_order = $newGid
+                    })
+                    $currentGroupId = $newGid
+                }
+                else {
+                    $encG = Protect-Secret -PlainText $cleanName -Key $script:aesKey
+                    $gCmd = $script:conn.CreateCommand()
+                    if ($null -eq $ParentGroupId) {
+                        $gCmd.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (NULL, @n, @niv, COALESCE((SELECT MAX(sort_order) FROM groups WHERE parent_id IS NULL), 0) + 1); SELECT last_insert_rowid();"
+                    }
+                    else {
+                        $gCmd.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (@pid, @n, @niv, COALESCE((SELECT MAX(sort_order) FROM groups WHERE parent_id = @pid), 0) + 1); SELECT last_insert_rowid();"
+                        $gCmd.Parameters.AddWithValue("@pid", [int]$ParentGroupId) | Out-Null
+                    }
+                    $gCmd.Parameters.AddWithValue("@n", $encG.Cipher) | Out-Null
+                    $gCmd.Parameters.AddWithValue("@niv", $encG.IV) | Out-Null
+                    $currentGroupId = [int]$gCmd.ExecuteScalar()
+                }
+                $script:groupNameMap[$currentGroupId] = $cleanName
+                $script:groupParentMap[$currentGroupId] = $ParentGroupId
+                $script:xmlImportedGroups++
+            }
+        }
+        # Import all <Entry> nodes inside this <Group>
+        foreach ($entryNode in $GroupNode.SelectNodes("Entry")) {
+            $fields = @{}
+            $extraList = New-Object System.Collections.Generic.List[PSCustomObject]
+
+            foreach ($strNode in $entryNode.SelectNodes("String")) {
+                $k = [string]$strNode.Key
+                $v = if ($strNode.Value -is [System.Xml.XmlElement]) { [string]$strNode.Value.InnerText } else { [string]$strNode.Value }
+                $fields[$k] = $v
+                if ($k -notin @("Title", "UserName", "Password", "URL", "Notes", "otp", "TOTP Seed")) {
+                    $extraList.Add([PSCustomObject]@{ Name = $k; Value = $v })
+                }
+            }
+
+            $title = if ($fields["Title"]) { $fields["Title"].Trim() } elseif ($fields["URL"]) { $fields["URL"].Trim() } else { "Imported Entry" }
+            $user  = if ($fields["UserName"]) { $fields["UserName"].Trim() } else { "" }
+            $pass  = if ($fields["Password"]) { $fields["Password"] } else { "" }
+            $url   = if ($fields["URL"]) { $fields["URL"].Trim() } else { "" }
+            $notes = if ($fields["Notes"]) { $fields["Notes"].Trim() } else { "" }
+            $totp  = if ($fields["otp"]) { $fields["otp"].Trim() } elseif ($fields["TOTP Seed"]) { $fields["TOTP Seed"].Trim() } else { "" }
+
+            if ([string]::IsNullOrEmpty($pass) -and [string]::IsNullOrEmpty($user)) { continue }
+
+            if ($script:vaultMode -eq "File") {
+                $efArr = @()
+                foreach ($ef in $extraList) {
+                    $efArr += [PSCustomObject]@{
+                        name  = (Protect-FieldBox -PlainText $ef.Name -Key $script:aesKey)
+                        value = (Protect-FieldBox -PlainText $ef.Value -Key $script:aesKey)
+                    }
+                }
+                $newEid = [int]$script:vaultStore.nextEntryId
+                $script:vaultStore.nextEntryId = $newEid + 1
+                $script:vaultStore.entries.Add([PSCustomObject]@{
+                    id           = $newEid
+                    group_id     = $currentGroupId
+                    title        = (Protect-FieldBox -PlainText $title -Key $script:aesKey)
+                    username     = (Protect-FieldBox -PlainText $user -Key $script:aesKey)
+                    password     = (Protect-FieldBox -PlainText $pass -Key $script:aesKey)
+                    url          = (Protect-FieldBox -PlainText $url -Key $script:aesKey)
+                    totp         = (Protect-FieldBox -PlainText $totp -Key $script:aesKey)
+                    notes        = (Protect-FieldBox -PlainText $notes -Key $script:aesKey)
+                    updated_at   = $nowIso
+                    is_pinned    = 0
+                    deleted_at   = $null
+                    history      = @()
+                    extra_fields = $efArr
+                    attachments  = @()
+                })
+            }
+            else {
+                $gidVal  = if ($null -eq $currentGroupId) { [DBNull]::Value } else { [int]$currentGroupId }
+                $encT    = Protect-Secret -PlainText $title -Key $script:aesKey
+                $encU    = Protect-Secret -PlainText $user  -Key $script:aesKey
+                $encP    = Protect-Secret -PlainText $pass  -Key $script:aesKey
+                $encUrl  = Protect-Secret -PlainText $url   -Key $script:aesKey
+                $encTotp = Protect-Secret -PlainText $totp  -Key $script:aesKey
+                $encN    = Protect-Secret -PlainText $notes -Key $script:aesKey
+
+                $ins = $script:conn.CreateCommand()
+                $ins.CommandText = @"
+INSERT INTO entries (group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv)
+VALUES (@gid, @t, @tiv, @u, @uiv, @p, @piv, @url, @urliv, @totp, @totpiv, @n, @niv);
+SELECT last_insert_rowid();
+"@
+                $ins.Parameters.AddWithValue("@gid", $gidVal)          | Out-Null
+                $ins.Parameters.AddWithValue("@t", $encT.Cipher)     | Out-Null
+                $ins.Parameters.AddWithValue("@tiv", $encT.IV)         | Out-Null
+                $ins.Parameters.AddWithValue("@u", $encU.Cipher)     | Out-Null
+                $ins.Parameters.AddWithValue("@uiv", $encU.IV)         | Out-Null
+                $ins.Parameters.AddWithValue("@p", $encP.Cipher)     | Out-Null
+                $ins.Parameters.AddWithValue("@piv", $encP.IV)         | Out-Null
+                $ins.Parameters.AddWithValue("@url", $encUrl.Cipher)   | Out-Null
+                $ins.Parameters.AddWithValue("@urliv", $encUrl.IV)       | Out-Null
+                $ins.Parameters.AddWithValue("@totp", $encTotp.Cipher)  | Out-Null
+                $ins.Parameters.AddWithValue("@totpiv", $encTotp.IV)      | Out-Null
+                $ins.Parameters.AddWithValue("@n", $encN.Cipher)     | Out-Null
+                $ins.Parameters.AddWithValue("@niv", $encN.IV)         | Out-Null
+                $newEid = [int]$ins.ExecuteScalar()
+
+                foreach ($ef in $extraList) {
+                    $encFn = Protect-Secret -PlainText $ef.Name  -Key $script:aesKey
+                    $encFv = Protect-Secret -PlainText $ef.Value -Key $script:aesKey
+                    $fIns = $script:conn.CreateCommand()
+                    $fIns.CommandText = "INSERT INTO entry_fields (entry_id, field_name, name_iv, field_value, val_iv) VALUES (@eid, @fn, @niv, @fv, @viv);"
+                    $fIns.Parameters.AddWithValue("@eid", $newEid)       | Out-Null
+                    $fIns.Parameters.AddWithValue("@fn", $encFn.Cipher)  | Out-Null
+                    $fIns.Parameters.AddWithValue("@niv", $encFn.IV)     | Out-Null
+                    $fIns.Parameters.AddWithValue("@fv", $encFv.Cipher)  | Out-Null
+                    $fIns.Parameters.AddWithValue("@viv", $encFv.IV)     | Out-Null
+                    $fIns.ExecuteNonQuery() | Out-Null
+                }
+            }
+            $script:xmlImportedEntries++
+        }
+
+        # Recurse into child <Group> nodes
+        foreach ($subGrp in $GroupNode.SelectNodes("Group")) {
+            Import-KeePassXmlGroupNode -GroupNode $subGrp -ParentGroupId $currentGroupId -IsRootContainer $false
+        }
+    }
+
+    $baseParentId = if ($null -eq $script:selectedGroupId -or [int]$script:selectedGroupId -lt 0) { $null } else { [int]$script:selectedGroupId }
+    Import-KeePassXmlGroupNode -GroupNode $rootGroup -ParentGroupId $baseParentId -IsRootContainer $true
+
+    if ($script:vaultMode -eq "File") { Save-EncryptedVaultFile }
+    Update-GroupTree -SelectGroupId $script:selectedGroupId
+    Update-Grid -Filter $txtSearch.Text
+    $statusLabel.Text = "Imported $($script:xmlImportedEntries) entries and $($script:xmlImportedGroups) groups from KeePass XML."
+    [System.Windows.Forms.MessageBox]::Show("Imported $($script:xmlImportedEntries) entries across $($script:xmlImportedGroups) groups from KeePass XML.", "XML Import Complete", "OK", "Information") | Out-Null
+}
 $importCsvAction = {
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
     $ofd.Title = "Import Passwords from CSV"
@@ -7431,7 +7674,6 @@ $importCsvAction = {
         [System.Windows.Forms.MessageBox]::Show("Successfully imported $importedCount entries into your encrypted vault.", "Import Complete", "OK", "Information") | Out-Null
         return
     }
-
     $tx = $script:conn.BeginTransaction()
     $importedCount = 0
     try {
@@ -7531,7 +7773,7 @@ VALUES (@gid, @t, @tiv, @u, @uiv, @p, @piv, @url, @urliv, @totp, @totpiv, @n, @n
 }
 $exportCsvAction = {
     $warn = [System.Windows.Forms.MessageBox]::Show(
-        "Warning: Exporting to CSV saves all passwords in PLAIN TEXT.nDelete the CSV file securely after migrating.n`nContinue?",
+        "Warning: Exporting to CSV saves all passwords in PLAIN TEXT.`nDelete the CSV file securely after migrating.`n`nContinue?",
         "Plain-Text CSV Export Warning",
         "YesNo",
         "Warning"
@@ -7539,7 +7781,7 @@ $exportCsvAction = {
     if ($warn -ne "Yes") { return }
     $sfd = New-Object System.Windows.Forms.SaveFileDialog
     $sfd.Title = "Export Vault to CSV"
-    $sfd.Filter = "CSV Files (.csv)|.csv"
+    $sfd.Filter = "CSV Files (*.csv)|*.csv"
     $sfd.FileName = "vault_export_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
     if ($sfd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
     $exportRows = @()
@@ -7582,6 +7824,7 @@ $exportCsvAction = {
     $statusLabel.Text = "Exported $($exportRows.Count) entries to CSV."
 }
 $miFileImportCsv.Add_Click($importCsvAction)
+$miFileImportXml.Add_Click($importKeePassXmlAction)
 $miFileExportCsv.Add_Click($exportCsvAction)
 $miFileSwitch.Add_Click($switchVaultAction)
 $miFileNewVault.Add_Click($newVaultAction)
@@ -7841,6 +8084,7 @@ $trayIconGraphic = [System.Drawing.Icon]::FromHandle($script:trayBmp.GetHicon())
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $trayMenu.Font = $uiFont
 $miTrayShow = $trayMenu.Items.Add("Unlock & Open MiniPass Vault")
+$miTrayConsole = $trayMenu.Items.Add("Show Console Window")
 $trayMenu.Items.Add("-") | Out-Null
 $miTrayExit = $trayMenu.Items.Add("Exit")
 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
@@ -7867,15 +8111,25 @@ $minimizeToTrayAndLockAction = {
     $treeGroups.Nodes.Clear()
     & $updateInspector
     $statusLabel.Text = "Vault locked in system tray."
-    $mainForm.ShowInTaskbar = $false
-    $mainForm.Hide()
+    $notifyIcon.Visible = $true
     $notifyIcon.Text = "MiniPass Vault (Locked)"
     $notifyIcon.ShowBalloonTip(1500, "MiniPass Vault", "Locked and minimized to system tray.", [System.Windows.Forms.ToolTipIcon]::Info)
+    $mainForm.BeginInvoke([Action] {
+            $mainForm.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+            $mainForm.ShowInTaskbar = $false
+            $mainForm.Hide()
+        })
 }
+
+$miTrayConsole.Add_Click($toggleConsoleAction)
+$trayMenu.Add_Opening({
+        $miTrayConsole.Text = (& $getConsoleMenuLabel)
+    })
 $restoreFromTrayAction = {
-    $mainForm.Show()
-    $mainForm.WindowState = [System.Windows.Forms.FormWindowState]::Normal
     $mainForm.ShowInTaskbar = $true
+    if (-not $mainForm.Visible) { $mainForm.Show() }
+    $mainForm.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+    $mainForm.BringToFront()
     $mainForm.Activate()
     if ($script:isTrayLocked -or $null -eq $script:aesKey) {
         $script:isLocking = $true
@@ -7920,6 +8174,10 @@ $notifyIcon.Add_DoubleClick($restoreFromTrayAction)
 $miTrayExit.Add_Click($exitAppAction)
 $mainForm.Add_Resize({
         if ($mainForm.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
+            if ($script:skipTrayOnNextMinimize) {
+                $script:skipTrayOnNextMinimize = $false
+                return
+            }
             if ($MinimizeToTray) {
                 & $minimizeToTrayAndLockAction
             }
@@ -7983,7 +8241,7 @@ $mainForm.Add_Shown({
         & $updateInspector
         $treeGroups.Focus()
         $script:lastActivity = [DateTime]::UtcNow
-        if ($IdleLockMinutes -gt 0) { $idleTimer.Start() }
+        $idleTimer.Start()
     })
 $mainForm.Add_FormClosed({
         foreach ($m in @($menuStrip, $addDropMenu, $copyDropMenu, $treeMenu, $gridMenu, $trayMenu)) {
