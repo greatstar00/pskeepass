@@ -42,10 +42,8 @@ function Invoke-WinRtAsync {
         $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethod
     })[0].MakeGenericMethod($ResultType)
     $task = $asTask.Invoke($null, @($AsyncOp))
-    while (-not $task.IsCompleted) {
-        [System.Windows.Forms.Application]::DoEvents()
-        Start-Sleep -Milliseconds 15
-    }
+    $asyncResult = [System.IAsyncResult]$task
+    while (-not $asyncResult.AsyncWaitHandle.WaitOne(20)) { }
     if ($task.IsFaulted) {
         throw $task.Exception.InnerException
     }
@@ -718,7 +716,8 @@ function Show-TextPromptDialog {
         [string]$Title,
         [string]$LabelText,
         [string]$DefaultValue = "",
-        [bool]$IsPassword = $false
+        [bool]$IsPassword = $false,
+        [System.Windows.Forms.IWin32Window]$Owner = $null
     )
     $t = Get-Theme
 
@@ -774,9 +773,12 @@ function Show-TextPromptDialog {
     $dlg.AcceptButton = $btnOk
     $dlg.CancelButton = $btnCancel
 
-    if ($dlg.ShowDialog() -eq "OK") {
-        if ($IsPassword) { return $txt.Text }
-        return $txt.Text.Trim()
+    $res = if ($null -ne $Owner) { $dlg.ShowDialog($Owner) } else { $dlg.ShowDialog() }
+    $val = $txt.Text
+    $dlg.Dispose()
+    if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
+        if ($IsPassword) { return $val }
+        return $val.Trim()
     }
     return $null
 }
@@ -8005,11 +8007,11 @@ $openSettingsAction = {
 
                 if ($null -eq $script:aesKey) {
                     $lblWhfbStatus.Text = "Status: Cache cleared (unlock to re-link)"
-                    [System.Windows.Forms.MessageBox]::Show($cfgForm, "Windows Hello cache cleared. Unlock the vault with your Master Password to re-link.", "Windows Hello Reset", "OK", "Information") | Out-Null
+                    [System.Windows.Forms.MessageBox]::Show("Windows Hello cache cleared. Unlock the vault with your Master Password to re-link.", "Windows Hello Reset", "OK", "Information") | Out-Null
                     return
                 }
 
-                $pw = Show-TextPromptDialog -Title "Re-link Windows Hello" -LabelText "Enter your current Master Password to re-link Windows Hello:" -IsPassword $true
+                $pw = Show-TextPromptDialog -Title "Re-link Windows Hello" -LabelText "Enter your current Master Password to re-link Windows Hello:" -IsPassword $true -Owner $cfgForm
                 if ([string]::IsNullOrWhiteSpace($pw)) {
                     $lblWhfbStatus.Text = "Status: Not linked"
                     return
@@ -8041,7 +8043,7 @@ $openSettingsAction = {
                 if (-not $validPw) {
                     $pw = $null
                     $lblWhfbStatus.Text = "Status: Not linked (wrong password)"
-                    [System.Windows.Forms.MessageBox]::Show($cfgForm, "Incorrect Master Password. Windows Hello cache was cleared and not re-linked.", "Verification Failed", "OK", "Error") | Out-Null
+                    [System.Windows.Forms.MessageBox]::Show("Incorrect Master Password. Windows Hello cache was cleared and not re-linked.", "Verification Failed", "OK", "Error") | Out-Null
                     return
                 }
 
@@ -8066,11 +8068,13 @@ $openSettingsAction = {
                 $script:cfgDirty = $false
 
                 $lblWhfbStatus.Text = "Status: Linked (.whfb cache active)"
-                [System.Windows.Forms.MessageBox]::Show($cfgForm, "Windows Hello has been reset and re-linked to your current Windows session.", "Windows Hello Linked", "OK", "Information") | Out-Null
+                [System.Windows.Forms.MessageBox]::Show("Windows Hello has been reset and re-linked to your current Windows session.", "Windows Hello Linked", "OK", "Information") | Out-Null
             }
             finally {
                 $btnResetWhfb.Enabled = $whfbSupported
+                $cfgForm.Enabled = $true
                 $cfgForm.Activate()
+                $cfgForm.BringToFront()
             }
         })
 
@@ -8081,14 +8085,6 @@ $openSettingsAction = {
             $lblDbl, $cmbDbl, $lblThm, $cmbThm,
             $chkLockMin, $chkTrayMin, $chkMinAfterCopy, $chkWhfb,
             $btnResetWhfb, $lblWhfbStatus
-        ))
-
-    $tabSecurity.Controls.AddRange(@(
-            $lblIdle, $numIdle, $lblClip, $numClip,
-            $lblExp, $numExp, $lblHist, $numHist,
-            $lblDefLen, $numDefLen, $lblTrashRet, $numTrashRet,
-            $lblDbl, $cmbDbl, $lblThm, $cmbThm,
-            $chkLockMin, $chkTrayMin, $chkMinAfterCopy, $chkWhfb
         ))
 
     $lblVPath = New-Object System.Windows.Forms.Label; $lblVPath.Text = "VaultPath:"; $lblVPath.Location = "16,22"; $lblVPath.Size = "95,20"; $lblVPath.ForeColor = $t.Muted
@@ -8148,7 +8144,7 @@ $openSettingsAction = {
     foreach ($txtCtrl in @($txtVPath, $txtDPath, $txtCPath, $txtWPath)) {
         $txtCtrl.Add_TextChanged($markCfgDirty)
     }
-        $btnSaveCfg = New-Object System.Windows.Forms.Button; $btnSaveCfg.Text = "Save Config"; $btnSaveCfg.Location = "348,434"; $btnSaveCfg.Size = "98,32"; $btnSaveCfg.DialogResult = "OK"
+    $btnSaveCfg = New-Object System.Windows.Forms.Button; $btnSaveCfg.Text = "Save Config"; $btnSaveCfg.Location = "348,434"; $btnSaveCfg.Size = "98,32"; $btnSaveCfg.DialogResult = "OK"
     Style-DialogButton -Btn $btnSaveCfg -Role "Primary"
     $btnCanCfg = New-Object System.Windows.Forms.Button; $btnCanCfg.Text = "Cancel"; $btnCanCfg.Location = "452,434"; $btnCanCfg.Size = "78,32"; $btnCanCfg.DialogResult = "Cancel"
     Style-DialogButton -Btn $btnCanCfg -Role "Default"
@@ -8164,11 +8160,11 @@ $openSettingsAction = {
     }
     $btnSaveCfg.Add_Click({
             $cfgForm.DialogResult = [System.Windows.Forms.DialogResult]::OK
-            $cfgForm.Close()
+            $cfgForm.BeginInvoke([Action] { $cfgForm.Close() })
         })
     $btnCanCfg.Add_Click({
             $cfgForm.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-            $cfgForm.Close()
+            $cfgForm.BeginInvoke([Action] { $cfgForm.Close() })
         })
 
     if ($cfgForm.ShowDialog() -eq "OK") {
@@ -8179,6 +8175,7 @@ $openSettingsAction = {
         $newWordsFull = Resolve-VaultConfigPath -RawPath $txtWPath.Text.Trim()
         $corePathsChanged = ($newVaultFull -ne $VaultPath) -or ($newDllFull -ne $dllPath) -or ($newCertFull -ne $CertPath)
         if ($newWordsFull -ne $WordListPath) { $script:customWordList = $null }
+		$script:VaultPath = $newVaultFull
         $script:dllPath = $newDllFull
         $script:CertPath = $newCertFull
         $script:WordListPath = $newWordsFull
