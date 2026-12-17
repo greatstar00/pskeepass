@@ -4,6 +4,9 @@ param(
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+#WHFB (windows hello for business
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Security.Credentials.UI.UserConsentVerifier, Windows.Security.Credentials.UI, ContentType = WindowsRuntime]
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::CatchException)
@@ -31,6 +34,70 @@ public static IntPtr GetHostWindow() {
     return (root != IntPtr.Zero) ? root : hWnd;
 }
 '
+}
+
+function Invoke-WinRtAsync {
+    param($AsyncOp, [Type]$ResultType)
+    $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethod
+    })[0].MakeGenericMethod($ResultType)
+    $task = $asTask.Invoke($null, @($AsyncOp))
+    $task.Wait()
+    return $task.Result
+}
+
+function Test-WindowsHelloAvailable {
+    try {
+        $op = [Windows.Security.Credentials.UI.UserConsentVerifier]::CheckAvailabilityAsync()
+        $res = Invoke-WinRtAsync -AsyncOp $op -ResultType ([Windows.Security.Credentials.UI.UserConsentVerifierAvailability])
+        return ($res -eq [Windows.Security.Credentials.UI.UserConsentVerifierAvailability]::Available)
+    }
+    catch { return $false }
+}
+
+function Request-WindowsHelloVerification {
+    param([string]$Message = "Verify your identity to unlock MiniPass Vault")
+    try {
+        $op = [Windows.Security.Credentials.UI.UserConsentVerifier]::RequestVerificationAsync($Message)
+        $res = Invoke-WinRtAsync -AsyncOp $op -ResultType ([Windows.Security.Credentials.UI.UserConsentVerificationResult])
+        return ($res -eq [Windows.Security.Credentials.UI.UserConsentVerificationResult]::Verified)
+    }
+    catch { return $false }
+}
+
+function Save-WhfbWrappedKey {
+    param([byte[]]$AesKey, [string]$MasterPassword, [string]$OutPath)
+    Add-Type -AssemblyName System.Security
+    $payload = [PSCustomObject]@{
+        KeyB64  = [Convert]::ToBase64String($AesKey)
+        PassB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($MasterPassword))
+    } | ConvertTo-Json -Compress
+    $plainBytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+    # Scope = CurrentUser ties decryption strictly to your Windows logon session
+    $protectedBytes = [System.Security.Cryptography.ProtectedData]::Protect(
+        $plainBytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser
+    )
+    [System.IO.File]::WriteAllBytes($OutPath, $protectedBytes)
+    [Array]::Clear($plainBytes, 0, $plainBytes.Length)
+}
+
+function Get-WhfbWrappedKey {
+    param([string]$InPath)
+    if (-not (Test-Path -LiteralPath $InPath)) { return $null }
+    Add-Type -AssemblyName System.Security
+    try {
+        $protectedBytes = [System.IO.File]::ReadAllBytes($InPath)
+        $plainBytes = [System.Security.Cryptography.ProtectedData]::Unprotect(
+            $protectedBytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser
+        )
+        $obj = ([System.Text.Encoding]::UTF8.GetString($plainBytes)) | ConvertFrom-Json
+        [Array]::Clear($plainBytes, 0, $plainBytes.Length)
+        return @{
+            AesKey   = [Convert]::FromBase64String($obj.KeyB64)
+            Password = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($obj.PassB64))
+        }
+    }
+    catch { return $null }
 }
 
 $toggleConsoleAction = {
@@ -135,6 +202,8 @@ $LockOnMinimize = if ($null -ne $config.LockOnMinimize) { [bool]$config.LockOnMi
 $MinimizeToTray = if ($null -ne $config.MinimizeToTray) { [bool]$config.MinimizeToTray }       else { $true }
 $MinimizeAfterCopy = if ($null -ne $config.MinimizeAfterCopy) { [bool]$config.MinimizeAfterCopy }    else { $false }
 $script:isDarkTheme = if ($null -ne $config.IsDarkTheme) { [bool]$config.IsDarkTheme }          else { $true }
+$script:EnableWhfb = if ($null -ne $config.EnableWhfb) { [bool]$config.EnableWhfb } else { $false }
+$script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($CertPath, ".whfb")
 $DoubleClickAction = if (-not [string]::IsNullOrWhiteSpace($config.DoubleClickAction)) { [string]$config.DoubleClickAction } else { "CopyPass" }
 $script:hiddenGridCols = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
 if ($null -ne $config.HiddenColumns) {
@@ -162,7 +231,8 @@ function Save-AppConfig {
         IsDarkTheme           = $script:isDarkTheme
         DoubleClickAction     = $DoubleClickAction
         TrashRetentionDays    = $TrashRetentionDays
-        HiddenColumns         = @($script:hiddenGridCols)
+        EnableWhfb            = $script:EnableWhfb
+        HiddenColumns         = @($script:hiddenGridCols)		
     }
     $cfgObj | ConvertTo-Json -Depth 2 | Set-Content -Path $ConfigPath -Encoding UTF8
 }
@@ -1092,6 +1162,7 @@ $newVaultAction = {
     $baseName = [System.IO.Path]::GetFileNameWithoutExtension($picked)
     $parentDir = Split-Path -Path $picked -Parent
     $script:CertPath = Join-Path (Join-Path $parentDir "certs") "${baseName}_cert.pfx.b64"
+	$script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
     if (Test-Path $script:CertPath) {
         Remove-Item -Path $script:CertPath -Force -ErrorAction SilentlyContinue
     }
@@ -1122,6 +1193,7 @@ $newVaultAction = {
         }
         $script:VaultPath = $prevVault
         $script:CertPath = $prevCert
+		$script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
         $script:vaultMode = $prevMode
         if ($prevMode -eq "SQLite") {
             $null = Initialize-VaultDatabase -TargetVaultPath $VaultPath
@@ -1519,22 +1591,28 @@ function Show-VaultUnlockDialog {
     $txtConfirmMaster.UseSystemPasswordChar = $true
     $confirmBoxWrap.Controls.Add($txtConfirmMaster)
 
-    $btnNewLogin = New-Object System.Windows.Forms.Button
-    $btnNewLogin.Text = "New Vault..."
-    $btnNewLogin.Size = New-Object System.Drawing.Size(96, 32)
+        $btnNewLogin = New-Object System.Windows.Forms.Button
+    $btnNewLogin.Text = "New..."
+    $btnNewLogin.Size = New-Object System.Drawing.Size(64, 32)
     $btnNewLogin.Visible = $AllowSwitch
     Style-DialogButton -Btn $btnNewLogin -Role "Subtle"
     $loginForm.Controls.Add($btnNewLogin)
 
     $btnSwitchLogin = New-Object System.Windows.Forms.Button
     $btnSwitchLogin.Text = "Switch..."
-    $btnSwitchLogin.Size = New-Object System.Drawing.Size(82, 32)
+    $btnSwitchLogin.Size = New-Object System.Drawing.Size(72, 32)
     $btnSwitchLogin.Visible = $AllowSwitch
     Style-DialogButton -Btn $btnSwitchLogin -Role "Subtle"
     $loginForm.Controls.Add($btnSwitchLogin)
 
+    $btnWhfb = New-Object System.Windows.Forms.Button
+    $btnWhfb.Text = "Windows Hello"
+    $btnWhfb.Size = New-Object System.Drawing.Size(112, 32)
+    Style-DialogButton -Btn $btnWhfb -Role "Subtle"
+    $loginForm.Controls.Add($btnWhfb)
+
     $btnUnlock = New-Object System.Windows.Forms.Button
-    $btnUnlock.Size = New-Object System.Drawing.Size(100, 32)
+    $btnUnlock.Size = New-Object System.Drawing.Size(92, 32)
     $btnUnlock.DialogResult = [System.Windows.Forms.DialogResult]::OK
     Style-DialogButton -Btn $btnUnlock -Role "Primary"
     $loginForm.AcceptButton = $btnUnlock
@@ -1542,11 +1620,56 @@ function Show-VaultUnlockDialog {
 
     $btnExit = New-Object System.Windows.Forms.Button
     $btnExit.Text = "Cancel"
-    $btnExit.Size = New-Object System.Drawing.Size(87, 32)
+    $btnExit.Size = New-Object System.Drawing.Size(74, 32)
     $btnExit.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     Style-DialogButton -Btn $btnExit -Role "Default"
     $loginForm.CancelButton = $btnExit
     $loginForm.Controls.Add($btnExit)
+
+    $tryWhfbUnlock = {
+        if (-not (Request-WindowsHelloVerification -Message "Unlock $(Split-Path $VaultPath -Leaf)")) {
+            return $false
+        }
+        $unwrapped = Get-WhfbWrappedKey -InPath $script:WhfbKeyPath
+        if ($null -eq $unwrapped) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Windows Hello cache missing or invalid. Please unlock with your Master Password once to re-link.",
+                "Windows Hello", "OK", "Warning"
+            ) | Out-Null
+            return $false
+        }
+
+        if ($script:vaultMode -eq "File") {
+            if (Open-EncryptedVaultFile -TargetPath $VaultPath -Password $unwrapped.Password) {
+                if (-not (Test-Path $CertPath)) {
+                    $script:vaultCert = New-AndSaveEncryptedPfx -Password $unwrapped.Password -AesKey $script:aesKey -OutFile $CertPath
+                }
+                else {
+                    $script:vaultCert = Import-EncryptedBase64PfxFile -InFile $CertPath -Password $unwrapped.Password -AesKey $script:aesKey
+                }
+                return $true
+            }
+        }
+        else {
+            $script:aesKey = $unwrapped.AesKey
+            if (-not (Test-Path $CertPath)) {
+                $script:vaultCert = New-AndSaveEncryptedPfx -Password $unwrapped.Password -AesKey $script:aesKey -OutFile $CertPath
+            }
+            else {
+                $script:vaultCert = Import-EncryptedBase64PfxFile -InFile $CertPath -Password $unwrapped.Password -AesKey $script:aesKey
+            }
+            return $true
+        }
+        return $false
+    }
+
+    $btnWhfb.Add_Click({
+            if (& $tryWhfbUnlock) {
+                $loginForm.Tag = "WHFB_UNLOCKED"
+                $loginForm.DialogResult = [System.Windows.Forms.DialogResult]::OK
+                $loginForm.Close()
+            }
+        })
 
     $updateLoginDialogMode = {
         param([bool]$CreatingFlag)
@@ -1560,14 +1683,18 @@ function Show-VaultUnlockDialog {
         $lblConfirmPrompt.Visible = $CreatingFlag
         $confirmBoxWrap.Visible = $CreatingFlag
 
+        $whfbReady = (-not $CreatingFlag -and $script:EnableWhfb -and (Test-Path -LiteralPath $script:WhfbKeyPath) -and (Test-WindowsHelloAvailable))
+        $btnWhfb.Visible = $whfbReady
+
         $btnY = if ($CreatingFlag) { 228 } else { 164 }
         $formH = if ($CreatingFlag) { 318 } else { 255 }
 
         $btnNewLogin.Location = New-Object System.Drawing.Point(20, $btnY)
-        $btnSwitchLogin.Location = New-Object System.Drawing.Point(122, $btnY)
-        $btnUnlock.Location = New-Object System.Drawing.Point(242, $btnY)
-        $btnExit.Location = New-Object System.Drawing.Point(348, $btnY)
-        $loginForm.Size = New-Object System.Drawing.Size(470, $formH)
+        $btnSwitchLogin.Location = New-Object System.Drawing.Point(88, $btnY)
+        $btnWhfb.Location = New-Object System.Drawing.Point($(if ($AllowSwitch) { 166 } else { 20 }), $btnY)
+        $btnUnlock.Location = New-Object System.Drawing.Point(285, $btnY)
+        $btnExit.Location = New-Object System.Drawing.Point(381, $btnY)
+        $loginForm.Size = New-Object System.Drawing.Size(490, $formH)
 
         $txtMaster.Clear()
         $txtConfirmMaster.Clear()
@@ -1592,8 +1719,12 @@ function Show-VaultUnlockDialog {
                 $baseName = [System.IO.Path]::GetFileNameWithoutExtension($picked)
                 $parentDir = Split-Path -Path $picked -Parent
                 $script:CertPath = Join-Path (Join-Path $parentDir "certs") "${baseName}_cert.pfx.b64"
+                $script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
                 if (Test-Path $script:CertPath) {
                     Remove-Item -Path $script:CertPath -Force -ErrorAction SilentlyContinue
+                }
+                if (Test-Path $script:WhfbKeyPath) {
+                    Remove-Item -Path $script:WhfbKeyPath -Force -ErrorAction SilentlyContinue
                 }
                 Save-AppConfig
 
@@ -1609,14 +1740,15 @@ function Show-VaultUnlockDialog {
                 $baseName = [System.IO.Path]::GetFileNameWithoutExtension($picked)
                 $parentDir = Split-Path -Path $picked -Parent
                 $script:CertPath = Join-Path (Join-Path $parentDir "certs") "${baseName}_cert.pfx.b64"
+                $script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
                 Save-AppConfig
 
                 $localCreating = Initialize-VaultDatabase -TargetVaultPath $VaultPath
                 & $updateLoginDialogMode $localCreating
             }
         })
-		
-	$loginForm.Add_Shown({
+
+    $loginForm.Add_Shown({
             $loginForm.Activate()
             if (-not $ShowWindow) {
                 $consolePtr = [Console.Window]::GetHostWindow()
@@ -1624,15 +1756,33 @@ function Show-VaultUnlockDialog {
                     [Console.Window]::ShowWindow($consolePtr, 0) | Out-Null # SW_HIDE
                 }
             }
+            if (-not $localCreating -and $script:EnableWhfb -and (Test-Path -LiteralPath $script:WhfbKeyPath) -and (Test-WindowsHelloAvailable)) {
+                if (& $tryWhfbUnlock) {
+                    $loginForm.Tag = "WHFB_UNLOCKED"
+                    $loginForm.DialogResult = [System.Windows.Forms.DialogResult]::OK
+                    $loginForm.Close()
+                }
+            }
         })
+
     while ($true) {
         $loginForm.DialogResult = [System.Windows.Forms.DialogResult]::None
+        $loginForm.Tag = $null
         $res = $loginForm.ShowDialog()
+
         if ($res -ne [System.Windows.Forms.DialogResult]::OK) {
             $txtMaster.Clear()
             $txtConfirmMaster.Clear()
             $loginForm.Dispose()
             return $false
+        }
+
+        # Handle successful WHFB unlock
+        if ($loginForm.Tag -eq "WHFB_UNLOCKED") {
+            $txtMaster.Clear()
+            $txtConfirmMaster.Clear()
+            $loginForm.Dispose()
+            return $true
         }
 
         $masterPass = $txtMaster.Text
@@ -1650,7 +1800,7 @@ function Show-VaultUnlockDialog {
                 $txtMaster.Focus()
                 continue
             }
- 
+
             $salt = New-Object byte[] 16
             [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($salt)
             $script:aesKey = Get-DerivedKey -Password $masterPass -Salt $salt
@@ -1689,6 +1839,10 @@ function Show-VaultUnlockDialog {
                 $grpInitCmd.ExecuteNonQuery() | Out-Null
             }
 
+            if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
+                Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutFile $script:WhfbKeyPath
+            }
+
             $txtMaster.Clear()
             $txtConfirmMaster.Clear()
             $loginForm.Dispose()
@@ -1703,6 +1857,12 @@ function Show-VaultUnlockDialog {
                     else {
                         $script:vaultCert = Import-EncryptedBase64PfxFile -InFile $CertPath -Password $masterPass -AesKey $script:aesKey
                     }
+
+                    # Cache key for future WHFB unlocks
+                    if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
+                        Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutFile $script:WhfbKeyPath
+                    }
+
                     $txtMaster.Clear()
                     $txtConfirmMaster.Clear()
                     $loginForm.Dispose()
@@ -1739,18 +1899,24 @@ function Show-VaultUnlockDialog {
                     else {
                         $script:vaultCert = Import-EncryptedBase64PfxFile -InFile $CertPath -Password $masterPass -AesKey $script:aesKey
                     }
+
+                    # Cache key for future WHFB unlocks
+                    if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
+                        Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutFile $script:WhfbKeyPath
+                    }
+
                     $txtMaster.Clear()
                     $txtConfirmMaster.Clear()
                     $loginForm.Dispose()
                     return $true
-                }
-            }
-            catch { }
-            [System.Windows.Forms.MessageBox]::Show("Incorrect Master Password.", "Access Denied", "OK", "Error") | Out-Null
-            $txtMaster.Clear()
-            $txtMaster.Focus()
-        }
-    }
+				}
+			}
+			catch { }
+				[System.Windows.Forms.MessageBox]::Show("Incorrect Master Password.", "Access Denied", "OK", "Error") | Out-Null
+				$txtMaster.Clear()
+				$txtMaster.Focus()
+			}
+		}
 }
 $script:aesKey = $null
 $script:vaultCert = $null
@@ -6733,6 +6899,7 @@ $switchVaultAction = {
     $baseName = [System.IO.Path]::GetFileNameWithoutExtension($picked)
     $parentDir = Split-Path -Path $picked -Parent
     $script:CertPath = Join-Path (Join-Path $parentDir "certs") "${baseName}_cert.pfx.b64"
+	$script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
     $newIsNew = Initialize-VaultDatabase -TargetVaultPath $VaultPath
     $script:aesKey = $null
     $script:vaultCert = $null
@@ -6752,6 +6919,7 @@ $switchVaultAction = {
     else {
         $script:VaultPath = $prevVault
         $script:CertPath = $prevCert
+		$script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
         $script:vaultMode = $prevMode
         if ($prevMode -eq "SQLite") {
             $null = Initialize-VaultDatabase -TargetVaultPath $VaultPath
@@ -6902,6 +7070,7 @@ $migrateS3dbToVaultAction = {
             $baseName = [System.IO.Path]::GetFileNameWithoutExtension($sfd.FileName)
             $parentDir = Split-Path -Path $sfd.FileName -Parent
             $script:CertPath = Join-Path (Join-Path $parentDir "certs") "${baseName}_cert.pfx.b64"
+			$script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
             $null = Initialize-VaultDatabase -TargetVaultPath $VaultPath
             $null = Open-EncryptedVaultFile -TargetPath $VaultPath -Password $srcPass
             $script:vaultCert = New-AndSaveEncryptedPfx -Password $srcPass -AesKey $script:aesKey -OutFile $CertPath
@@ -7708,7 +7877,7 @@ $openSettingsAction = {
 
     $cfgForm = New-Object System.Windows.Forms.Form
     $cfgForm.Text = "Settings - keepass.config.json"
-    $cfgForm.Size = New-Object System.Drawing.Size(560, 470)
+    $cfgForm.Size = New-Object System.Drawing.Size(560, 526)
     $cfgForm.StartPosition = "CenterParent"
     $cfgForm.FormBorderStyle = "FixedDialog"
     $cfgForm.MaximizeBox = $false
@@ -7739,7 +7908,7 @@ $openSettingsAction = {
 
     $tabs = New-Object System.Windows.Forms.TabControl
     $tabs.Location = "16,50"
-    $tabs.Size = "514,320"
+    $tabs.Size = New-Object System.Drawing.Size(514, 376)
     $tabs.Font = $uiFont
 
     $tabSecurity = New-Object System.Windows.Forms.TabPage("Security, Generator & UI")
@@ -7783,13 +7952,130 @@ $openSettingsAction = {
     $chkLockMin = New-Object System.Windows.Forms.CheckBox; $chkLockMin.Text = "LockOnMinimize (lock vault when minimized)"; $chkLockMin.Location = "16,198"; $chkLockMin.Size = "440,22"; $chkLockMin.Checked = $LockOnMinimize; $chkLockMin.ForeColor = $t.Text
     $chkTrayMin = New-Object System.Windows.Forms.CheckBox; $chkTrayMin.Text = "MinimizeToTray (hide window to system tray icon when minimized)"; $chkTrayMin.Location = "16,226"; $chkTrayMin.Size = "460,22"; $chkTrayMin.Checked = $MinimizeToTray; $chkTrayMin.ForeColor = $t.Text
     $chkMinAfterCopy = New-Object System.Windows.Forms.CheckBox; $chkMinAfterCopy.Text = "MinimizeAfterCopy (minimize to taskbar after copying User, Pass, or 2FA)"; $chkMinAfterCopy.Location = "16,254"; $chkMinAfterCopy.Size = "475,22"; $chkMinAfterCopy.Checked = $MinimizeAfterCopy; $chkMinAfterCopy.ForeColor = $t.Text
+	
+	$whfbSupported = Test-WindowsHelloAvailable
+    $chkWhfb = New-Object System.Windows.Forms.CheckBox
+    $chkWhfb.Text = if ($whfbSupported) {
+        "EnableWhfb (unlock with Windows Hello PIN / fingerprint / face)"
+    }
+    else {
+        "EnableWhfb (Windows Hello not configured on this device)"
+    }
+    $chkWhfb.Location = "16,282"
+    $chkWhfb.Size = "475,22"
+    $chkWhfb.Checked = ($script:EnableWhfb -and $whfbSupported)
+    $chkWhfb.Enabled = $whfbSupported
+    $chkWhfb.ForeColor = $t.Text
+    $chkWhfb.Add_CheckedChanged($markCfgDirty)
+	$btnResetWhfb = New-Object System.Windows.Forms.Button
+    $btnResetWhfb.Text = "Reset / Re-link Windows Hello"
+    $btnResetWhfb.Location = "36,308"
+    $btnResetWhfb.Size = "198,26"
+    $btnResetWhfb.Enabled = $whfbSupported
+    Style-DialogButton -Btn $btnResetWhfb -Role "Subtle"
+
+    $lblWhfbStatus = New-Object System.Windows.Forms.Label
+    $lblWhfbStatus.Location = "242,312"
+    $lblWhfbStatus.Size = "250,20"
+    $lblWhfbStatus.Font = $uiSmallFont
+    $lblWhfbStatus.ForeColor = $t.Muted
+    $lblWhfbStatus.Text = if (Test-Path -LiteralPath $script:WhfbKeyPath) {
+        "Status: Linked (.whfb cache active)"
+    }
+    else {
+        "Status: Not linked"
+    }
+
+    $btnResetWhfb.Add_Click({
+            $targetCert = Resolve-VaultConfigPath -RawPath $txtCPath.Text.Trim()
+            if ([string]::IsNullOrWhiteSpace($targetCert)) { $targetCert = $script:CertPath }
+            $targetWhfbPath = [System.IO.Path]::ChangeExtension($targetCert, ".whfb")
+
+            if (Test-Path -LiteralPath $targetWhfbPath) {
+                Remove-Item -Path $targetWhfbPath -Force -ErrorAction SilentlyContinue
+            }
+
+            if ($null -eq $script:aesKey) {
+                $lblWhfbStatus.Text = "Status: Cache cleared (unlock to re-link)"
+                [System.Windows.Forms.MessageBox]::Show("Windows Hello cache cleared. Unlock the vault with your Master Password to re-link.", "Windows Hello Reset", "OK", "Information") | Out-Null
+                return
+            }
+
+            $pw = Show-TextPromptDialog -Title "Re-link Windows Hello" -LabelText "Enter your current Master Password to re-link Windows Hello:" -IsPassword $true
+            if ([string]::IsNullOrWhiteSpace($pw)) {
+                $lblWhfbStatus.Text = "Status: Not linked"
+                return
+            }
+
+            # Verify the entered Master Password before writing the .whfb cache
+            $validPw = $false
+            if ($script:vaultMode -eq "File") {
+                [byte[]]$testKey = Get-DerivedKey -Password $pw -Salt $script:vaultSalt
+                $diff = 0
+                for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($script:aesKey[$i] -bxor $testKey[$i]) }
+                [Array]::Clear($testKey, 0, $testKey.Length)
+                $validPw = ($diff -eq 0)
+            }
+            else {
+                $mCmd = $script:conn.CreateCommand()
+                $mCmd.CommandText = "SELECT salt, verifier, ver_iv FROM meta WHERE id = 1;"
+                $mr = $mCmd.ExecuteReader()
+                if ($mr.Read()) {
+                    [byte[]]$testKey = Get-DerivedKey -Password $pw -Salt ([byte[]]$mr["salt"])
+                    try {
+                        $validPw = ((Unprotect-Secret -Cipher ([byte[]]$mr["verifier"]) -IV ([byte[]]$mr["ver_iv"]) -Key $testKey) -eq "VAULT_OK")
+                    }
+                    catch { }
+                    [Array]::Clear($testKey, 0, $testKey.Length)
+                }
+                $mr.Close()
+            }
+
+            if (-not $validPw) {
+                $pw = $null
+                $lblWhfbStatus.Text = "Status: Not linked (wrong password)"
+                [System.Windows.Forms.MessageBox]::Show("Incorrect Master Password. Windows Hello cache was cleared and not re-linked.", "Verification Failed", "OK", "Error") | Out-Null
+                return
+            }
+
+            if (-not (Request-WindowsHelloVerification -Message "Verify identity to re-link Windows Hello")) {
+                $pw = $null
+                $lblWhfbStatus.Text = "Status: Not linked (verification cancelled)"
+                return
+            }
+
+            $whfbDir = Split-Path -Path $targetWhfbPath -Parent
+            if ($whfbDir -and -not (Test-Path -LiteralPath $whfbDir)) {
+                New-Item -ItemType Directory -Path $whfbDir -Force | Out-Null
+            }
+
+            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $pw -OutFile $targetWhfbPath
+            $pw = $null
+
+            $chkWhfb.Checked = $true
+            $script:EnableWhfb = $true
+            $script:WhfbKeyPath = $targetWhfbPath
+            Save-AppConfig
+
+            $lblWhfbStatus.Text = "Status: Linked (.whfb cache active)"
+            [System.Windows.Forms.MessageBox]::Show("Windows Hello has been reset and re-linked to your current Windows session.", "Windows Hello Linked", "OK", "Information") | Out-Null
+        })
 
     $tabSecurity.Controls.AddRange(@(
             $lblIdle, $numIdle, $lblClip, $numClip,
             $lblExp, $numExp, $lblHist, $numHist,
             $lblDefLen, $numDefLen, $lblTrashRet, $numTrashRet,
             $lblDbl, $cmbDbl, $lblThm, $cmbThm,
-            $chkLockMin, $chkTrayMin, $chkMinAfterCopy
+            $chkLockMin, $chkTrayMin, $chkMinAfterCopy, $chkWhfb,
+            $btnResetWhfb, $lblWhfbStatus
+        ))
+
+    $tabSecurity.Controls.AddRange(@(
+            $lblIdle, $numIdle, $lblClip, $numClip,
+            $lblExp, $numExp, $lblHist, $numHist,
+            $lblDefLen, $numDefLen, $lblTrashRet, $numTrashRet,
+            $lblDbl, $cmbDbl, $lblThm, $cmbThm,
+            $chkLockMin, $chkTrayMin, $chkMinAfterCopy, $chkWhfb
         ))
 
     $lblVPath = New-Object System.Windows.Forms.Label; $lblVPath.Text = "VaultPath:"; $lblVPath.Location = "16,22"; $lblVPath.Size = "95,20"; $lblVPath.ForeColor = $t.Muted
@@ -7849,9 +8135,9 @@ $openSettingsAction = {
     foreach ($txtCtrl in @($txtVPath, $txtDPath, $txtCPath, $txtWPath)) {
         $txtCtrl.Add_TextChanged($markCfgDirty)
     }
-    $btnSaveCfg = New-Object System.Windows.Forms.Button; $btnSaveCfg.Text = "Save Config"; $btnSaveCfg.Location = "348,378"; $btnSaveCfg.Size = "98,32"; $btnSaveCfg.DialogResult = "OK"
+    $btnSaveCfg = New-Object System.Windows.Forms.Button; $btnSaveCfg.Text = "Save Config"; $btnSaveCfg.Location = "348,434"; $btnSaveCfg.Size = "98,32"; $btnSaveCfg.DialogResult = "OK"
     Style-DialogButton -Btn $btnSaveCfg -Role "Primary"
-    $btnCanCfg = New-Object System.Windows.Forms.Button; $btnCanCfg.Text = "Cancel"; $btnCanCfg.Location = "452,378"; $btnCanCfg.Size = "78,32"; $btnCanCfg.DialogResult = "Cancel"
+    $btnCanCfg = New-Object System.Windows.Forms.Button; $btnCanCfg.Text = "Cancel"; $btnCanCfg.Location = "452,434"; $btnCanCfg.Size = "78,32"; $btnCanCfg.DialogResult = "Cancel"
     Style-DialogButton -Btn $btnCanCfg -Role "Default"
     $cfgForm.Controls.AddRange(@($btnSaveCfg, $btnCanCfg))
     $cfgForm.AcceptButton = $btnSaveCfg
@@ -7871,10 +8157,21 @@ $openSettingsAction = {
         $newWordsFull = Resolve-VaultConfigPath -RawPath $txtWPath.Text.Trim()
         $corePathsChanged = ($newVaultFull -ne $VaultPath) -or ($newDllFull -ne $dllPath) -or ($newCertFull -ne $CertPath)
         if ($newWordsFull -ne $WordListPath) { $script:customWordList = $null }
-        $script:VaultPath = $newVaultFull
         $script:dllPath = $newDllFull
         $script:CertPath = $newCertFull
         $script:WordListPath = $newWordsFull
+        $script:EnableWhfb = $chkWhfb.Checked
+        $script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
+        if (-not $script:EnableWhfb -and (Test-Path -LiteralPath $script:WhfbKeyPath)) {
+            Remove-Item -Path $script:WhfbKeyPath -Force -ErrorAction SilentlyContinue
+        }
+        elseif ($script:EnableWhfb -and $whfbSupported -and $null -ne $script:aesKey -and -not (Test-Path -LiteralPath $script:WhfbKeyPath)) {
+            $pwForCache = Show-TextPromptDialog -Title "Link Windows Hello" -LabelText "Enter your current Master Password to enable Windows Hello:" -IsPassword $true
+            if (-not [string]::IsNullOrWhiteSpace($pwForCache)) {
+                Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $pwForCache -OutFile $script:WhfbKeyPath
+                $pwForCache = $null
+            }
+        }
         $script:IdleLockMinutes = [int]$numIdle.Value
         $script:ClipboardSecs = [int]$numClip.Value
         $script:PasswordExpiryDays = [int]$numExp.Value
@@ -8389,11 +8686,15 @@ $changeMasterAction = {
                 $att.data = (Protect-BytesBox -PlainBytes $rawB -Key $newKey)
             }
         }
-        Save-EncryptedBase64PfxFile -Cert $script:vaultCert -Password $txtNew.Text -AesKey $newKey -OutFile $CertPath
+		Save-EncryptedBase64PfxFile -Cert $script:vaultCert -Password $txtNew.Text -AesKey $newKey -OutFile $CertPath
         [Array]::Clear($script:aesKey, 0, $script:aesKey.Length)
         $script:aesKey = $newKey
         $script:vaultSalt = $newSalt
         Save-EncryptedVaultFile
+
+        if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
+            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $txtNew.Text -OutFile $script:WhfbKeyPath
+        }
         $statusLabel.Text = "Master password changed! Dual-re-encrypted $($script:vaultStore.entries.Count) entries, $($script:vaultStore.groups.Count) groups, and cert file."
         [System.Windows.Forms.MessageBox]::Show("Master Password, cert file, and entire .vault file re-encrypted successfully.", "Success", "OK", "Information") | Out-Null
         $txtCur.Clear(); $txtNew.Clear(); $txtCnf.Clear(); $cpForm.Dispose()
@@ -8614,6 +8915,10 @@ WHERE id = @id;
         $tx.Commit()
         [Array]::Clear($script:aesKey, 0, $script:aesKey.Length)
         $script:aesKey = $newKey
+
+        if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
+            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $txtNew.Text -OutFile $script:WhfbKeyPath
+        }
         $vacCmd = $script:conn.CreateCommand()
         $vacCmd.CommandText = "VACUUM;"
         $vacCmd.ExecuteNonQuery() | Out-Null
