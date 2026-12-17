@@ -42,7 +42,13 @@ function Invoke-WinRtAsync {
         $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethod
     })[0].MakeGenericMethod($ResultType)
     $task = $asTask.Invoke($null, @($AsyncOp))
-    $task.Wait()
+    while (-not $task.IsCompleted) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 15
+    }
+    if ($task.IsFaulted) {
+        throw $task.Exception.InnerException
+    }
     return $task.Result
 }
 
@@ -1840,7 +1846,7 @@ function Show-VaultUnlockDialog {
             }
 
             if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
-                Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutFile $script:WhfbKeyPath
+                Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutPath $script:WhfbKeyPath
             }
 
             $txtMaster.Clear()
@@ -1860,7 +1866,7 @@ function Show-VaultUnlockDialog {
 
                     # Cache key for future WHFB unlocks
                     if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
-                        Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutFile $script:WhfbKeyPath
+                        Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutPath $script:WhfbKeyPath
                     }
 
                     $txtMaster.Clear()
@@ -1902,7 +1908,7 @@ function Show-VaultUnlockDialog {
 
                     # Cache key for future WHFB unlocks
                     if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
-                        Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutFile $script:WhfbKeyPath
+                        Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutPath $script:WhfbKeyPath
                     }
 
                     $txtMaster.Clear()
@@ -7987,78 +7993,85 @@ $openSettingsAction = {
     }
 
     $btnResetWhfb.Add_Click({
-            $targetCert = Resolve-VaultConfigPath -RawPath $txtCPath.Text.Trim()
-            if ([string]::IsNullOrWhiteSpace($targetCert)) { $targetCert = $script:CertPath }
-            $targetWhfbPath = [System.IO.Path]::ChangeExtension($targetCert, ".whfb")
+            $btnResetWhfb.Enabled = $false
+            try {
+                $targetCert = Resolve-VaultConfigPath -RawPath $txtCPath.Text.Trim()
+                if ([string]::IsNullOrWhiteSpace($targetCert)) { $targetCert = $script:CertPath }
+                $targetWhfbPath = [System.IO.Path]::ChangeExtension($targetCert, ".whfb")
 
-            if (Test-Path -LiteralPath $targetWhfbPath) {
-                Remove-Item -Path $targetWhfbPath -Force -ErrorAction SilentlyContinue
-            }
-
-            if ($null -eq $script:aesKey) {
-                $lblWhfbStatus.Text = "Status: Cache cleared (unlock to re-link)"
-                [System.Windows.Forms.MessageBox]::Show("Windows Hello cache cleared. Unlock the vault with your Master Password to re-link.", "Windows Hello Reset", "OK", "Information") | Out-Null
-                return
-            }
-
-            $pw = Show-TextPromptDialog -Title "Re-link Windows Hello" -LabelText "Enter your current Master Password to re-link Windows Hello:" -IsPassword $true
-            if ([string]::IsNullOrWhiteSpace($pw)) {
-                $lblWhfbStatus.Text = "Status: Not linked"
-                return
-            }
-
-            # Verify the entered Master Password before writing the .whfb cache
-            $validPw = $false
-            if ($script:vaultMode -eq "File") {
-                [byte[]]$testKey = Get-DerivedKey -Password $pw -Salt $script:vaultSalt
-                $diff = 0
-                for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($script:aesKey[$i] -bxor $testKey[$i]) }
-                [Array]::Clear($testKey, 0, $testKey.Length)
-                $validPw = ($diff -eq 0)
-            }
-            else {
-                $mCmd = $script:conn.CreateCommand()
-                $mCmd.CommandText = "SELECT salt, verifier, ver_iv FROM meta WHERE id = 1;"
-                $mr = $mCmd.ExecuteReader()
-                if ($mr.Read()) {
-                    [byte[]]$testKey = Get-DerivedKey -Password $pw -Salt ([byte[]]$mr["salt"])
-                    try {
-                        $validPw = ((Unprotect-Secret -Cipher ([byte[]]$mr["verifier"]) -IV ([byte[]]$mr["ver_iv"]) -Key $testKey) -eq "VAULT_OK")
-                    }
-                    catch { }
-                    [Array]::Clear($testKey, 0, $testKey.Length)
+                if (Test-Path -LiteralPath $targetWhfbPath) {
+                    Remove-Item -Path $targetWhfbPath -Force -ErrorAction SilentlyContinue
                 }
-                $mr.Close()
-            }
 
-            if (-not $validPw) {
+                if ($null -eq $script:aesKey) {
+                    $lblWhfbStatus.Text = "Status: Cache cleared (unlock to re-link)"
+                    [System.Windows.Forms.MessageBox]::Show($cfgForm, "Windows Hello cache cleared. Unlock the vault with your Master Password to re-link.", "Windows Hello Reset", "OK", "Information") | Out-Null
+                    return
+                }
+
+                $pw = Show-TextPromptDialog -Title "Re-link Windows Hello" -LabelText "Enter your current Master Password to re-link Windows Hello:" -IsPassword $true
+                if ([string]::IsNullOrWhiteSpace($pw)) {
+                    $lblWhfbStatus.Text = "Status: Not linked"
+                    return
+                }
+
+                $validPw = $false
+                if ($script:vaultMode -eq "File") {
+                    [byte[]]$testKey = Get-DerivedKey -Password $pw -Salt $script:vaultSalt
+                    $diff = 0
+                    for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($script:aesKey[$i] -bxor $testKey[$i]) }
+                    [Array]::Clear($testKey, 0, $testKey.Length)
+                    $validPw = ($diff -eq 0)
+                }
+                else {
+                    $mCmd = $script:conn.CreateCommand()
+                    $mCmd.CommandText = "SELECT salt, verifier, ver_iv FROM meta WHERE id = 1;"
+                    $mr = $mCmd.ExecuteReader()
+                    if ($mr.Read()) {
+                        [byte[]]$testKey = Get-DerivedKey -Password $pw -Salt ([byte[]]$mr["salt"])
+                        try {
+                            $validPw = ((Unprotect-Secret -Cipher ([byte[]]$mr["verifier"]) -IV ([byte[]]$mr["ver_iv"]) -Key $testKey) -eq "VAULT_OK")
+                        }
+                        catch { }
+                        [Array]::Clear($testKey, 0, $testKey.Length)
+                    }
+                    $mr.Close()
+                }
+
+                if (-not $validPw) {
+                    $pw = $null
+                    $lblWhfbStatus.Text = "Status: Not linked (wrong password)"
+                    [System.Windows.Forms.MessageBox]::Show($cfgForm, "Incorrect Master Password. Windows Hello cache was cleared and not re-linked.", "Verification Failed", "OK", "Error") | Out-Null
+                    return
+                }
+
+                if (-not (Request-WindowsHelloVerification -Message "Verify identity to re-link Windows Hello")) {
+                    $pw = $null
+                    $lblWhfbStatus.Text = "Status: Not linked (verification cancelled)"
+                    return
+                }
+
+                $whfbDir = Split-Path -Path $targetWhfbPath -Parent
+                if ($whfbDir -and -not (Test-Path -LiteralPath $whfbDir)) {
+                    New-Item -ItemType Directory -Path $whfbDir -Force | Out-Null
+                }
+
+                Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $pw -OutPath $targetWhfbPath
                 $pw = $null
-                $lblWhfbStatus.Text = "Status: Not linked (wrong password)"
-                [System.Windows.Forms.MessageBox]::Show("Incorrect Master Password. Windows Hello cache was cleared and not re-linked.", "Verification Failed", "OK", "Error") | Out-Null
-                return
+
+                $chkWhfb.Checked = $true
+                $script:EnableWhfb = $true
+                $script:WhfbKeyPath = $targetWhfbPath
+                Save-AppConfig
+                $script:cfgDirty = $false
+
+                $lblWhfbStatus.Text = "Status: Linked (.whfb cache active)"
+                [System.Windows.Forms.MessageBox]::Show($cfgForm, "Windows Hello has been reset and re-linked to your current Windows session.", "Windows Hello Linked", "OK", "Information") | Out-Null
             }
-
-            if (-not (Request-WindowsHelloVerification -Message "Verify identity to re-link Windows Hello")) {
-                $pw = $null
-                $lblWhfbStatus.Text = "Status: Not linked (verification cancelled)"
-                return
+            finally {
+                $btnResetWhfb.Enabled = $whfbSupported
+                $cfgForm.Activate()
             }
-
-            $whfbDir = Split-Path -Path $targetWhfbPath -Parent
-            if ($whfbDir -and -not (Test-Path -LiteralPath $whfbDir)) {
-                New-Item -ItemType Directory -Path $whfbDir -Force | Out-Null
-            }
-
-            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $pw -OutFile $targetWhfbPath
-            $pw = $null
-
-            $chkWhfb.Checked = $true
-            $script:EnableWhfb = $true
-            $script:WhfbKeyPath = $targetWhfbPath
-            Save-AppConfig
-
-            $lblWhfbStatus.Text = "Status: Linked (.whfb cache active)"
-            [System.Windows.Forms.MessageBox]::Show("Windows Hello has been reset and re-linked to your current Windows session.", "Windows Hello Linked", "OK", "Information") | Out-Null
         })
 
     $tabSecurity.Controls.AddRange(@(
@@ -8135,7 +8148,7 @@ $openSettingsAction = {
     foreach ($txtCtrl in @($txtVPath, $txtDPath, $txtCPath, $txtWPath)) {
         $txtCtrl.Add_TextChanged($markCfgDirty)
     }
-    $btnSaveCfg = New-Object System.Windows.Forms.Button; $btnSaveCfg.Text = "Save Config"; $btnSaveCfg.Location = "348,434"; $btnSaveCfg.Size = "98,32"; $btnSaveCfg.DialogResult = "OK"
+        $btnSaveCfg = New-Object System.Windows.Forms.Button; $btnSaveCfg.Text = "Save Config"; $btnSaveCfg.Location = "348,434"; $btnSaveCfg.Size = "98,32"; $btnSaveCfg.DialogResult = "OK"
     Style-DialogButton -Btn $btnSaveCfg -Role "Primary"
     $btnCanCfg = New-Object System.Windows.Forms.Button; $btnCanCfg.Text = "Cancel"; $btnCanCfg.Location = "452,434"; $btnCanCfg.Size = "78,32"; $btnCanCfg.DialogResult = "Cancel"
     Style-DialogButton -Btn $btnCanCfg -Role "Default"
@@ -8149,6 +8162,15 @@ $openSettingsAction = {
         }
         return $true
     }
+    $btnSaveCfg.Add_Click({
+            $cfgForm.DialogResult = [System.Windows.Forms.DialogResult]::OK
+            $cfgForm.Close()
+        })
+    $btnCanCfg.Add_Click({
+            $cfgForm.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+            $cfgForm.Close()
+        })
+
     if ($cfgForm.ShowDialog() -eq "OK") {
         $script:TrashRetentionDays = [int]$numTrashRet.Value
         $newVaultFull = Resolve-VaultConfigPath -RawPath $txtVPath.Text.Trim()
@@ -8168,7 +8190,7 @@ $openSettingsAction = {
         elseif ($script:EnableWhfb -and $whfbSupported -and $null -ne $script:aesKey -and -not (Test-Path -LiteralPath $script:WhfbKeyPath)) {
             $pwForCache = Show-TextPromptDialog -Title "Link Windows Hello" -LabelText "Enter your current Master Password to enable Windows Hello:" -IsPassword $true
             if (-not [string]::IsNullOrWhiteSpace($pwForCache)) {
-                Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $pwForCache -OutFile $script:WhfbKeyPath
+                Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $pwForCache -OutPath $script:WhfbKeyPath
                 $pwForCache = $null
             }
         }
@@ -8693,7 +8715,7 @@ $changeMasterAction = {
         Save-EncryptedVaultFile
 
         if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
-            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $txtNew.Text -OutFile $script:WhfbKeyPath
+            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $txtNew.Text -OutPath $script:WhfbKeyPath
         }
         $statusLabel.Text = "Master password changed! Dual-re-encrypted $($script:vaultStore.entries.Count) entries, $($script:vaultStore.groups.Count) groups, and cert file."
         [System.Windows.Forms.MessageBox]::Show("Master Password, cert file, and entire .vault file re-encrypted successfully.", "Success", "OK", "Information") | Out-Null
@@ -8917,7 +8939,7 @@ WHERE id = @id;
         $script:aesKey = $newKey
 
         if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
-            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $txtNew.Text -OutFile $script:WhfbKeyPath
+            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $txtNew.Text -OutPath $script:WhfbKeyPath
         }
         $vacCmd = $script:conn.CreateCommand()
         $vacCmd.CommandText = "VACUUM;"
