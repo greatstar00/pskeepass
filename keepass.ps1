@@ -18,14 +18,23 @@ if (-not ('Console.Window' -as [type])) {
 [DllImport("kernel32.dll")]
 public static extern IntPtr GetConsoleWindow();
 [DllImport("user32.dll")]
+public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+[DllImport("user32.dll")]
 public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 [DllImport("user32.dll")]
 public static extern bool IsWindowVisible(IntPtr hWnd);
+
+public static IntPtr GetHostWindow() {
+    IntPtr hWnd = GetConsoleWindow();
+    if (hWnd == IntPtr.Zero) return IntPtr.Zero;
+    IntPtr root = GetAncestor(hWnd, 3); // GA_ROOTOWNER: targets Windows Terminal wrapper if present, or conhost.exe directly
+    return (root != IntPtr.Zero) ? root : hWnd;
+}
 '
 }
 
 $toggleConsoleAction = {
-    $consolePtr = [Console.Window]::GetConsoleWindow()
+    $consolePtr = [Console.Window]::GetHostWindow()
     if ($consolePtr -eq [IntPtr]::Zero) {
         [System.Windows.Forms.MessageBox]::Show("No console window is attached to this process.", "Console Window", "OK", "Information") | Out-Null
         return
@@ -34,30 +43,16 @@ $toggleConsoleAction = {
         [Console.Window]::ShowWindow($consolePtr, 0) | Out-Null # SW_HIDE
     }
     else {
-        [Console.Window]::ShowWindow($consolePtr, 5) | Out-Null # SW_SHOW
+        [Console.Window]::ShowWindow($consolePtr, 9) | Out-Null # SW_RESTORE (un-minimizes and brings to front)
     }
 }
 
 $getConsoleMenuLabel = {
-    $consolePtr = [Console.Window]::GetConsoleWindow()
+    $consolePtr = [Console.Window]::GetHostWindow()
     if ($consolePtr -ne [IntPtr]::Zero -and [Console.Window]::IsWindowVisible($consolePtr)) {
         return "Hide Console Window"
     }
     return "Show Console Window"
-}
-
-if (-not $ShowWindow) {
-    $hideConsoleTimer = New-Object System.Windows.Forms.Timer
-    $hideConsoleTimer.Interval = 9000
-    $hideConsoleTimer.Add_Tick({
-            $hideConsoleTimer.Stop()
-            $hideConsoleTimer.Dispose()
-            $consolePtr = [Console.Window]::GetConsoleWindow()
-            if ($consolePtr -ne [IntPtr]::Zero) {
-                [Console.Window]::ShowWindow($consolePtr, 0) | Out-Null
-            }
-        })
-    $hideConsoleTimer.Start()
 }
 write-host "This will be automatically hidden after a few seconds."
 
@@ -108,8 +103,9 @@ if (-not (Test-Path $ConfigPath)) {
         LockOnMinimize        = $false
         MinimizeToTray        = $true
         MinimizeAfterCopy     = $false
-        IsDarkTheme           = $true
+		IsDarkTheme           = $true
         DoubleClickAction     = "CopyPass"
+        HiddenColumns         = @()
     }
     $defaultConfig | ConvertTo-Json -Depth 2 | Set-Content -Path $ConfigPath -Encoding UTF8
 }
@@ -140,6 +136,14 @@ $MinimizeToTray = if ($null -ne $config.MinimizeToTray) { [bool]$config.Minimize
 $MinimizeAfterCopy = if ($null -ne $config.MinimizeAfterCopy) { [bool]$config.MinimizeAfterCopy }    else { $false }
 $script:isDarkTheme = if ($null -ne $config.IsDarkTheme) { [bool]$config.IsDarkTheme }          else { $true }
 $DoubleClickAction = if (-not [string]::IsNullOrWhiteSpace($config.DoubleClickAction)) { [string]$config.DoubleClickAction } else { "CopyPass" }
+$script:hiddenGridCols = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+if ($null -ne $config.HiddenColumns) {
+    foreach ($hc in $config.HiddenColumns) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc)) {
+            [void]$script:hiddenGridCols.Add([string]$hc)
+        }
+    }
+}
 
 function Save-AppConfig {
     $cfgObj = [ordered]@{
@@ -158,6 +162,7 @@ function Save-AppConfig {
         IsDarkTheme           = $script:isDarkTheme
         DoubleClickAction     = $DoubleClickAction
         TrashRetentionDays    = $TrashRetentionDays
+        HiddenColumns         = @($script:hiddenGridCols)
     }
     $cfgObj | ConvertTo-Json -Depth 2 | Set-Content -Path $ConfigPath -Encoding UTF8
 }
@@ -1610,6 +1615,16 @@ function Show-VaultUnlockDialog {
                 & $updateLoginDialogMode $localCreating
             }
         })
+		
+	$loginForm.Add_Shown({
+            $loginForm.Activate()
+            if (-not $ShowWindow) {
+                $consolePtr = [Console.Window]::GetHostWindow()
+                if ($consolePtr -ne [IntPtr]::Zero) {
+                    [Console.Window]::ShowWindow($consolePtr, 0) | Out-Null # SW_HIDE
+                }
+            }
+        })
     while ($true) {
         $loginForm.DialogResult = [System.Windows.Forms.DialogResult]::None
         $res = $loginForm.ShowDialog()
@@ -1896,12 +1911,31 @@ $lblSearchIcon.Font = $uiSmallFont
 $lblSearchIcon.Location = New-Object System.Drawing.Point(10, 7)
 $lblSearchIcon.Size = New-Object System.Drawing.Size(44, 16)
 $searchBoxWrap.Controls.Add($lblSearchIcon)
+
 $txtSearch = New-Object System.Windows.Forms.TextBox
 $txtSearch.Location = New-Object System.Drawing.Point(56, 5)
-$txtSearch.Size = New-Object System.Drawing.Size(204, 20)
+$txtSearch.Size = New-Object System.Drawing.Size(184, 20)
 $txtSearch.BorderStyle = "None"
 $txtSearch.Font = $uiFont
 $searchBoxWrap.Controls.Add($txtSearch)
+
+$btnClearSearch = New-Object System.Windows.Forms.Button
+$btnClearSearch.Text = "×"
+$btnClearSearch.Font = New-Object System.Drawing.Font("Segoe UI", 11, [System.Drawing.FontStyle]::Bold)
+$btnClearSearch.Location = New-Object System.Drawing.Point(242, 3)
+$btnClearSearch.Size = New-Object System.Drawing.Size(24, 24)
+$btnClearSearch.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnClearSearch.FlatAppearance.BorderSize = 0
+$btnClearSearch.Cursor = [System.Windows.Forms.Cursors]::Hand
+$btnClearSearch.TabStop = $false
+$btnClearSearch.Visible = $false
+Set-RoundedRegion -Ctrl $btnClearSearch -Radius 6
+$btnClearSearch.Add_Click({
+        $txtSearch.Clear()
+        $txtSearch.Focus()
+        $statusLabel.Text = "Search filter cleared."
+    })
+$searchBoxWrap.Controls.Add($btnClearSearch)
 
 $addDropMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $addDropMenu.Font = $uiFont
@@ -2191,10 +2225,7 @@ $lblInspTotp.Add_Click({
         if ($null -ne $res) {
             [System.Windows.Forms.Clipboard]::SetText($res.Code)
             $lblInspTotp.Text = "2FA: $($res.Code)  (Copied!)"
-            $statusLabel.Text = "Copied 2FA code $($res.Code) (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied 2FA code $($res.Code)"
             & $invokePostCopyMinimize
         }
     })
@@ -2285,7 +2316,7 @@ $grid.ReadOnly = $true
 $grid.AllowUserToAddRows = $false
 $grid.AllowUserToDeleteRows = $false
 $grid.SelectionMode = "FullRowSelect"
-$grid.MultiSelect = $false
+$grid.MultiSelect = $true
 $grid.RowHeadersVisible = $false
 $grid.AutoSizeColumnsMode = "Fill"
 $rightCard.Controls.Add($grid)
@@ -2319,7 +2350,9 @@ $grid.Add_CellMouseLeave({
 
 $gridMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $gridMenu.Font = $uiFont
+$miGridAdd = $gridMenu.Items.Add("New Entry... (Ctrl+N)")
 $miGridView = $gridMenu.Items.Add("Quick View (Space / F3)")
+$miGridAdd.Add_Click({ Show-EntryDialog -EntryId $null -DefaultGroupId $script:selectedGroupId })
 $miGridEdit = $gridMenu.Items.Add("Edit Entry (Ctrl+E)")
 $miGridPin = $gridMenu.Items.Add("Add / Remove Favorite (Ctrl+P)")
 $miGridDup = $gridMenu.Items.Add("Duplicate Entry (Ctrl+D)")
@@ -2335,6 +2368,189 @@ $miGridOpenUrl = $gridMenu.Items.Add("Open URL in Browser (Ctrl+Shift+U)")
 $miGridSep2 = $gridMenu.Items.Add("-")
 $miGridDelete = $gridMenu.Items.Add("Delete Entry")
 $grid.ContextMenuStrip = $gridMenu
+
+$getSelectedEntryIds = {
+    $ids = New-Object System.Collections.Generic.List[int]
+    foreach ($r in $grid.SelectedRows) {
+        if ($null -ne $r.Cells["ID"].Value) { [void]$ids.Add([int]$r.Cells["ID"].Value) }
+    }
+    return , $ids
+}
+
+$bulkPinAction = {
+    param([int]$PinState)
+    $ids = & $getSelectedEntryIds
+    if ($ids.Count -eq 0) { return }
+
+    if ($script:vaultMode -eq "File") {
+        foreach ($ent in $script:vaultStore.entries) {
+            if ($ids.Contains([int]$ent.id)) {
+                $ent.is_pinned = $PinState
+            }
+        }
+        Save-EncryptedVaultFile
+    }
+    else {
+        foreach ($eid in $ids) {
+            $c = $script:conn.CreateCommand()
+            $c.CommandText = "UPDATE entries SET is_pinned = @pin WHERE id = @id;"
+            $c.Parameters.AddWithValue("@pin", $PinState) | Out-Null
+            $c.Parameters.AddWithValue("@id", $eid) | Out-Null
+            $c.ExecuteNonQuery() | Out-Null
+        }
+    }
+
+    Update-Grid -Filter $txtSearch.Text
+    $statusLabel.Text = if ($PinState -eq 1) { "Added $($ids.Count) entries to Favorites." } else { "Removed $($ids.Count) entries from Favorites." }
+}
+
+$bulkMoveAction = {
+    $ids = & $getSelectedEntryIds
+    if ($ids.Count -eq 0) { return }
+    $t = Get-Theme
+    $mvDlg = New-Object System.Windows.Forms.Form
+    $mvDlg.Text = "Move $($ids.Count) Entries to Group"
+    $mvDlg.Size = "380,175"; $mvDlg.StartPosition = "CenterParent"; $mvDlg.FormBorderStyle = "FixedDialog"
+    $mvDlg.MaximizeBox = $false; $mvDlg.MinimizeBox = $false; $mvDlg.BackColor = $t.Bg; $mvDlg.ForeColor = $t.Text; $mvDlg.Font = $uiFont
+
+    $cmbDest = New-Object System.Windows.Forms.ComboBox
+    $cmbDest.Location = "18,24"; $cmbDest.Size = "328,25"; $cmbDest.DropDownStyle = "DropDownList"; $cmbDest.BackColor = $t.Surface; $cmbDest.ForeColor = $t.Text
+    [void]$cmbDest.Items.Add([PSCustomObject]@{ Id = $null; Label = "All Groups (Unassigned)" })
+    foreach ($gid in $script:groupNameMap.Keys) {
+        [void]$cmbDest.Items.Add([PSCustomObject]@{ Id = [int]$gid; Label = (Get-GroupFullPath -GroupId $gid) })
+    }
+    $cmbDest.DisplayMember = "Label"; $cmbDest.SelectedIndex = 0
+
+    $btnOk = New-Object System.Windows.Forms.Button; $btnOk.Text = "Move"; $btnOk.Location = "182,78"; $btnOk.Size = "78,30"; $btnOk.DialogResult = "OK"; Style-DialogButton -Btn $btnOk -Role "Primary"
+    $btnCan = New-Object System.Windows.Forms.Button; $btnCan.Text = "Cancel"; $btnCan.Location = "268,78"; $btnCan.Size = "78,30"; $btnCan.DialogResult = "Cancel"; Style-DialogButton -Btn $btnCan -Role "Default"
+    $mvDlg.Controls.AddRange(@($cmbDest, $btnOk, $btnCan)); $mvDlg.AcceptButton = $btnOk; $mvDlg.CancelButton = $btnCan
+
+    if ($mvDlg.ShowDialog() -eq "OK") {
+        $destId = $cmbDest.SelectedItem.Id
+        if ($script:vaultMode -eq "File") {
+            foreach ($ent in $script:vaultStore.entries) {
+                if ($ids.Contains([int]$ent.id)) { $ent.group_id = $destId; $ent.deleted_at = $null }
+            }
+            Save-EncryptedVaultFile
+        }
+        else {
+            $gidParam = if ($null -eq $destId) { [DBNull]::Value } else { [int]$destId }
+            foreach ($eid in $ids) {
+                $c = $script:conn.CreateCommand()
+                $c.CommandText = "UPDATE entries SET group_id = @gid, deleted_at = NULL WHERE id = @id;"
+                $c.Parameters.AddWithValue("@gid", $gidParam) | Out-Null
+                $c.Parameters.AddWithValue("@id", $eid) | Out-Null
+                $c.ExecuteNonQuery() | Out-Null
+            }
+        }
+        Update-Grid -Filter $txtSearch.Text
+        $statusLabel.Text = "Moved $($ids.Count) entries to '$(Get-GroupFullPath -GroupId $destId)'."
+    }
+    $mvDlg.Dispose()
+}
+
+$bulkDeleteAction = {
+    $ids = & $getSelectedEntryIds
+    if ($ids.Count -eq 0) { return }
+    $inTrash = ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3)
+    $msg = if ($inTrash) { "Permanently delete $($ids.Count) selected entries?" } else { "Move $($ids.Count) selected entries to Recycle Bin?" }
+    if ([System.Windows.Forms.MessageBox]::Show($msg, "Confirm Bulk Delete", "YesNo", "Warning") -ne "Yes") { return }
+
+    foreach ($eid in $ids) {
+        if ($inTrash) {
+            & $permanentlyDeleteEntryById $eid
+        }
+        elseif ($script:vaultMode -eq "File") {
+            $ent = $script:vaultStore.entries | Where-Object { [int]$PSItem.id -eq $eid } | Select-Object -First 1
+            if ($null -ne $ent) { $ent.deleted_at = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss") }
+        }
+        else {
+            $c = $script:conn.CreateCommand()
+            $c.CommandText = "UPDATE entries SET deleted_at = CURRENT_TIMESTAMP WHERE id = @id;"
+            $c.Parameters.AddWithValue("@id", $eid) | Out-Null
+            $c.ExecuteNonQuery() | Out-Null
+        }
+    }
+    if (-not $inTrash -and $script:vaultMode -eq "File") { Save-EncryptedVaultFile }
+    Update-Grid -Filter $txtSearch.Text
+    $statusLabel.Text = if ($inTrash) { "Permanently deleted $($ids.Count) entries." } else { "Moved $($ids.Count) entries to Recycle Bin." }
+}
+
+$bulkRestoreAction = {
+    $ids = & $getSelectedEntryIds
+    if ($ids.Count -eq 0) { return }
+
+    if ($script:vaultMode -eq "File") {
+        foreach ($ent in $script:vaultStore.entries) {
+            if ($ids.Contains([int]$ent.id)) {
+                $ent.deleted_at = $null
+            }
+        }
+        Save-EncryptedVaultFile
+    }
+    else {
+        foreach ($eid in $ids) {
+            $c = $script:conn.CreateCommand()
+            $c.CommandText = "UPDATE entries SET deleted_at = NULL WHERE id = @id;"
+            $c.Parameters.AddWithValue("@id", $eid) | Out-Null
+            $c.ExecuteNonQuery() | Out-Null
+        }
+    }
+
+    Update-Grid -Filter $txtSearch.Text
+    $statusLabel.Text = "Restored $($ids.Count) entries from Recycle Bin."
+}
+
+$miGridBulkRestore = $gridMenu.Items.Add("Bulk Restore Selected")
+$miGridBulkRestore.Add_Click($bulkRestoreAction)
+
+
+$miGridBulkStar   = $gridMenu.Items.Add("Add Selected to Favorites")
+$miGridBulkUnstar = $gridMenu.Items.Add("Remove Selected from Favorites")
+$miGridBulkMove   = $gridMenu.Items.Add("Bulk Move to Group...")
+$miGridBulkDel    = $gridMenu.Items.Add("Bulk Delete Selected")
+
+$miGridBulkStar.Add_Click({ & $bulkPinAction 1 })
+$miGridBulkUnstar.Add_Click({ & $bulkPinAction 0 })
+$miGridBulkMove.Add_Click($bulkMoveAction)
+$miGridBulkDel.Add_Click($bulkDeleteAction)
+$mnuCols = New-Object System.Windows.Forms.ToolStripMenuItem("Columns")
+foreach ($colName in @("Group", "Username", "URL", "2FA", "Age", "Notes", "Updated")) {
+    $miCol = New-Object System.Windows.Forms.ToolStripMenuItem($colName)
+    $miCol.Checked = (-not $script:hiddenGridCols.Contains($colName))
+    $miCol.CheckOnClick = $true
+    $miCol.Tag = $colName
+    $miCol.Add_Click({
+            param($s, $e)
+            $cn = [string]$s.Tag
+            if ($s.Checked) {
+                [void]$script:hiddenGridCols.Remove($cn)
+            }
+            else {
+                [void]$script:hiddenGridCols.Add($cn)
+            }
+            if ($grid.Columns[$cn]) { $grid.Columns[$cn].Visible = $s.Checked }
+            Save-AppConfig
+        })
+    [void]$mnuCols.DropDownItems.Add($miCol)
+}
+
+$mnuCols.DropDownItems.Add("-") | Out-Null
+$miResetCols = $mnuCols.DropDownItems.Add("Reset to Default")
+$miResetCols.Add_Click({
+        $script:hiddenGridCols.Clear()
+        foreach ($item in $mnuCols.DropDownItems) {
+            if ($item -is [System.Windows.Forms.ToolStripMenuItem] -and $null -ne $item.Tag) {
+                $item.Checked = $true
+            }
+        }
+        Save-AppConfig
+        Update-Grid -Filter $txtSearch.Text
+        $statusLabel.Text = "Reset grid columns to default."
+    })
+
+[void]$mnuView.DropDownItems.Add($mnuCols)
+
 
 $statusStrip = New-Object System.Windows.Forms.StatusStrip
 $statusStrip.Font = $uiSmallFont
@@ -2452,6 +2668,9 @@ function Apply-AppTheme {
     $lblSearchIcon.ForeColor = $t.Muted
     $txtSearch.BackColor = $t.Bg
     $txtSearch.ForeColor = $t.Text
+	$btnClearSearch.BackColor = $t.Bg
+    $btnClearSearch.ForeColor = $t.Muted
+	$btnClearSearch.FlatAppearance.MouseOverBackColor = $t.Hover
     $treeGroups.BackColor = $t.Surface
     $treeGroups.ForeColor = $t.Text
     $treeGroups.LineColor = if ($script:isDarkTheme) { [System.Drawing.Color]::FromArgb(148, 163, 184) } else { [System.Drawing.Color]::FromArgb(100, 116, 139) }
@@ -2494,13 +2713,31 @@ function Apply-AppTheme {
     $topBar.Invalidate()
 }
 Apply-AppTheme
+$script:clipRemainingSecs = 0
+$script:clipBaseStatus = ""
+
 $clipTimer = New-Object System.Windows.Forms.Timer
-$clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
+$clipTimer.Interval = 1000
 $clipTimer.Add_Tick({
-        [System.Windows.Forms.Clipboard]::Clear()
-        $statusLabel.Text = "Clipboard cleared automatically."
-        $clipTimer.Stop()
+        $script:clipRemainingSecs--
+        if ($script:clipRemainingSecs -le 0) {
+            $clipTimer.Stop()
+            [System.Windows.Forms.Clipboard]::Clear()
+            $statusLabel.Text = "Clipboard cleared automatically."
+        }
+        else {
+            $statusLabel.Text = "$($script:clipBaseStatus) (clears in $($script:clipRemainingSecs)s)..."
+        }
     })
+
+function Start-ClipboardCountdown {
+    param([string]$MessagePrefix)
+    $script:clipRemainingSecs = [Math]::Max(1, $ClipboardSecs)
+    $script:clipBaseStatus = $MessagePrefix
+    $statusLabel.Text = "$($script:clipBaseStatus) (clears in $($script:clipRemainingSecs)s)..."
+    $clipTimer.Stop()
+    $clipTimer.Start()
+}
 
 $lockVaultAction = {
     if ($script:isLocking -or $null -eq $script:aesKey) { return }
@@ -3267,6 +3504,8 @@ function Update-Grid {
             $row.Cells["Age"].Style.BackColor = [System.Drawing.Color]::FromArgb(255, 240, 240)
         }
     }
+	
+	foreach ($hc in $script:hiddenGridCols) { if ($grid.Columns[$hc]) { $grid.Columns[$hc].Visible = $false } }
 }
 
 function Show-PasswordHistoryDialog {
@@ -3369,10 +3608,7 @@ function Show-PasswordHistoryDialog {
             if ($lv.SelectedItems.Count -eq 0) { return }
             $chosenPass = [string]$lv.SelectedItems[0].Tag
             [System.Windows.Forms.Clipboard]::SetText($chosenPass)
-            $statusLabel.Text = "Copied historical password for '$EntryTitle' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied historical password for '$EntryTitle'"
         })
 
     $btnRestoreOld.Add_Click({
@@ -3387,30 +3623,55 @@ function Show-PasswordHistoryDialog {
     $histForm.Dispose()
 }
 
+$script:dragEntryIds = @()
+
 $grid.Add_MouseDown({
         param($sender, $e)
         $script:lastActivity = [DateTime]::UtcNow
+        $hit = $grid.HitTest($e.X, $e.Y)
+
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
+            if ($hit.RowIndex -ge 0) {
+                $clickedRow = $grid.Rows.Item($hit.RowIndex)
+                if (-not $clickedRow.Selected) {
+                    $grid.ClearSelection()
+                    $clickedRow.Selected = $true
+                    $grid.CurrentCell = $clickedRow.Cells["Title"]
+                }
+            }
+            else {
+                $grid.ClearSelection()
+            }
+            return
+        }
+
         if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
-            $hit = $grid.HitTest($e.X, $e.Y)
             if ($hit.RowIndex -ge 0) {
                 $script:dragStartPoint = New-Object System.Drawing.Point($e.X, $e.Y)
-                $script:dragEntryId = [int]$grid.Rows.Item($hit.RowIndex).Cells["ID"].Value
+                $clickedRow = $grid.Rows.Item($hit.RowIndex)
+                if ($clickedRow.Selected -and $grid.SelectedRows.Count -gt 1) {
+                    $script:dragEntryIds = @(& $getSelectedEntryIds)
+                }
+                else {
+                    $script:dragEntryIds = @([int]$clickedRow.Cells["ID"].Value)
+                }
             }
             else {
                 $script:dragStartPoint = [System.Drawing.Point]::Empty
-                $script:dragEntryId = $null
+                $script:dragEntryIds = @()
             }
         }
     })
+
 $grid.Add_MouseMove({
         param($sender, $e)
-        if (($e.Button -band [System.Windows.Forms.MouseButtons]::Left) -eq [System.Windows.Forms.MouseButtons]::Left -and $null -ne $script:dragEntryId) {
+        if (($e.Button -band [System.Windows.Forms.MouseButtons]::Left) -eq [System.Windows.Forms.MouseButtons]::Left -and $script:dragEntryIds.Count -gt 0) {
             $dx = [Math]::Abs($e.X - $script:dragStartPoint.X)
             $dy = [Math]::Abs($e.Y - $script:dragStartPoint.Y)
             if ($dx -ge 6 -or $dy -ge 6) {
-                $entryToMove = $script:dragEntryId
-                $script:dragEntryId = $null
-                [void]$grid.DoDragDrop([string]$entryToMove, [System.Windows.Forms.DragDropEffects]::Move)
+                $payload = "ENTRIES:" + ($script:dragEntryIds -join ",")
+                $script:dragEntryIds = @()
+                [void]$grid.DoDragDrop($payload, [System.Windows.Forms.DragDropEffects]::Move)
             }
         }
     })
@@ -3465,11 +3726,44 @@ $treeGroups.Add_DragOver({
             return
         }
 
+        $dragCount = if ($rawData.StartsWith("ENTRIES:")) {
+            @($rawData.Substring(8) -split ',' | Where-Object { -not [string]::IsNullOrWhiteSpace($PSItem) }).Count
+        }
+        else {
+            1
+        }
+        $itemLabel = if ($dragCount -eq 1) { "1 entry" } else { "$dragCount entries" }
+
+        if ($null -eq $targetNode) {
+            $e.Effect = [System.Windows.Forms.DragDropEffects]::None
+            $statusLabel.Text = "Drag $itemLabel onto a group, Favorites, or Recycle Bin..."
+            return
+        }
+
+        $tId = if ($null -eq $targetNode.Tag) { 0 } else { [int]$targetNode.Tag }
+        if ($tId -lt 0 -and $tId -notin @(-2, -3, -8)) {
+            $e.Effect = [System.Windows.Forms.DragDropEffects]::None
+            $statusLabel.Text = "Cannot drop $itemLabel onto '$($targetNode.Text)'."
+            return
+        }
+
         $e.Effect = [System.Windows.Forms.DragDropEffects]::Move
-        if ($null -ne $targetNode) {
-            $treeGroups.SelectedNode = $targetNode
+        $treeGroups.SelectedNode = $targetNode
+
+        if ($tId -eq -2) {
+            $statusLabel.Text = "Drop to add $itemLabel to ★ Favorites."
+        }
+        elseif ($tId -eq -3) {
+            $statusLabel.Text = "Drop to move $itemLabel to 🗑 Recycle Bin."
+        }
+        elseif ($tId -eq -8) {
+            $statusLabel.Text = "Drop to unassign $itemLabel to 📂 Unassigned."
+        }
+        else {
+            $statusLabel.Text = "Drop to move $itemLabel to '$($targetNode.Text)'."
         }
     })
+
 $treeGroups.Add_DragDrop({
         param($sender, $e)
         if (-not $e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::Text)) { return }
@@ -3487,42 +3781,50 @@ $treeGroups.Add_DragDrop({
             return
         }
 
-        $movedEntryId = 0
-        if (-not [int]::TryParse($rawData, [ref]$movedEntryId)) { return }
+        $movedIds = New-Object System.Collections.Generic.List[int]
+        $idTokens = if ($rawData.StartsWith("ENTRIES:")) { $rawData.Substring(8) -split ',' } else { @($rawData) }
+        foreach ($tok in $idTokens) {
+            $parsedId = 0
+            if ([int]::TryParse($tok, [ref]$parsedId)) { [void]$movedIds.Add($parsedId) }
+        }
+        if ($movedIds.Count -eq 0) { return }
+
         $targetGroupId = $targetNode.Tag
+        $countLabel = if ($movedIds.Count -eq 1) { "entry #$($movedIds[0])" } else { "$($movedIds.Count) entries" }
 
         if ($script:vaultMode -eq "File") {
-            $entObj = $script:vaultStore.entries | Where-Object { [int]$PSItem.id -eq $movedEntryId } | Select-Object -First 1
-            if ($null -eq $entObj) { return }
             $nowIso = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss")
 
             if ($null -ne $targetGroupId) {
                 $tId = [int]$targetGroupId
                 if ($tId -eq -2) {
-                    $entObj.is_pinned = 1
-                    $entObj.deleted_at = $null
+                    foreach ($entObj in $script:vaultStore.entries) {
+                        if ($movedIds.Contains([int]$entObj.id)) { $entObj.is_pinned = 1; $entObj.deleted_at = $null }
+                    }
                     Save-EncryptedVaultFile
                     $script:selectedGroupId = -2
                     Update-Grid -Filter $txtSearch.Text
-                    $statusLabel.Text = "Added entry #$movedEntryId to Favorites."
+                    $statusLabel.Text = "Added $countLabel to Favorites."
                     return
                 }
                 if ($tId -eq -3) {
-                    $entObj.deleted_at = $nowIso
+                    foreach ($entObj in $script:vaultStore.entries) {
+                        if ($movedIds.Contains([int]$entObj.id)) { $entObj.deleted_at = $nowIso }
+                    }
                     Save-EncryptedVaultFile
                     $script:selectedGroupId = -3
                     Update-Grid -Filter $txtSearch.Text
-                    $statusLabel.Text = "Moved entry #$movedEntryId to Recycle Bin."
+                    $statusLabel.Text = "Moved $countLabel to Recycle Bin."
                     return
                 }
                 if ($tId -eq -8) {
-                    $entObj.group_id = $null
-                    $entObj.deleted_at = $null
-                    $entObj.updated_at = $nowIso
+                    foreach ($entObj in $script:vaultStore.entries) {
+                        if ($movedIds.Contains([int]$entObj.id)) { $entObj.group_id = $null; $entObj.deleted_at = $null; $entObj.updated_at = $nowIso }
+                    }
                     Save-EncryptedVaultFile
                     $script:selectedGroupId = -8
                     Update-Grid -Filter $txtSearch.Text
-                    $statusLabel.Text = "Moved entry #$movedEntryId to '📂 Unassigned'."
+                    $statusLabel.Text = "Moved $countLabel to '📂 Unassigned'."
                     return
                 }
                 if ($tId -lt 0) {
@@ -3531,47 +3833,57 @@ $treeGroups.Add_DragDrop({
                 }
             }
 
-            $entObj.group_id = if ($null -eq $targetGroupId) { $null } else { [int]$targetGroupId }
-            $entObj.deleted_at = $null
-            $entObj.updated_at = $nowIso
+            $destGid = if ($null -eq $targetGroupId) { $null } else { [int]$targetGroupId }
+            foreach ($entObj in $script:vaultStore.entries) {
+                if ($movedIds.Contains([int]$entObj.id)) {
+                    $entObj.group_id = $destGid
+                    $entObj.deleted_at = $null
+                    $entObj.updated_at = $nowIso
+                }
+            }
             Save-EncryptedVaultFile
             $script:selectedGroupId = $targetGroupId
             Update-Grid -Filter $txtSearch.Text
-            $destName = Get-GroupFullPath -GroupId $targetGroupId
-            $statusLabel.Text = "Moved entry #$movedEntryId to '$destName'."
+            $statusLabel.Text = "Moved $countLabel to '$(Get-GroupFullPath -GroupId $targetGroupId)'."
             return
         }
 
         if ($null -ne $targetGroupId) {
             $tId = [int]$targetGroupId
             if ($tId -eq -2) {
-                $pCmd = $script:conn.CreateCommand()
-                $pCmd.CommandText = "UPDATE entries SET is_pinned = 1, deleted_at = NULL WHERE id = @id;"
-                $pCmd.Parameters.AddWithValue("@id", $movedEntryId) | Out-Null
-                $pCmd.ExecuteNonQuery() | Out-Null
+                foreach ($eid in $movedIds) {
+                    $pCmd = $script:conn.CreateCommand()
+                    $pCmd.CommandText = "UPDATE entries SET is_pinned = 1, deleted_at = NULL WHERE id = @id;"
+                    $pCmd.Parameters.AddWithValue("@id", $eid) | Out-Null
+                    $pCmd.ExecuteNonQuery() | Out-Null
+                }
                 $script:selectedGroupId = -2
                 Update-Grid -Filter $txtSearch.Text
-                $statusLabel.Text = "Added entry #$movedEntryId to Favorites."
+                $statusLabel.Text = "Added $countLabel to Favorites."
                 return
             }
             if ($tId -eq -3) {
-                $tCmd = $script:conn.CreateCommand()
-                $tCmd.CommandText = "UPDATE entries SET deleted_at = CURRENT_TIMESTAMP WHERE id = @id;"
-                $tCmd.Parameters.AddWithValue("@id", $movedEntryId) | Out-Null
-                $tCmd.ExecuteNonQuery() | Out-Null
+                foreach ($eid in $movedIds) {
+                    $tCmd = $script:conn.CreateCommand()
+                    $tCmd.CommandText = "UPDATE entries SET deleted_at = CURRENT_TIMESTAMP WHERE id = @id;"
+                    $tCmd.Parameters.AddWithValue("@id", $eid) | Out-Null
+                    $tCmd.ExecuteNonQuery() | Out-Null
+                }
                 $script:selectedGroupId = -3
                 Update-Grid -Filter $txtSearch.Text
-                $statusLabel.Text = "Moved entry #$movedEntryId to Recycle Bin."
+                $statusLabel.Text = "Moved $countLabel to Recycle Bin."
                 return
             }
             if ($tId -eq -8) {
-                $uCmd = $script:conn.CreateCommand()
-                $uCmd.CommandText = "UPDATE entries SET group_id = NULL, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = @id;"
-                $uCmd.Parameters.AddWithValue("@id", $movedEntryId) | Out-Null
-                $uCmd.ExecuteNonQuery() | Out-Null
+                foreach ($eid in $movedIds) {
+                    $uCmd = $script:conn.CreateCommand()
+                    $uCmd.CommandText = "UPDATE entries SET group_id = NULL, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = @id;"
+                    $uCmd.Parameters.AddWithValue("@id", $eid) | Out-Null
+                    $uCmd.ExecuteNonQuery() | Out-Null
+                }
                 $script:selectedGroupId = -8
                 Update-Grid -Filter $txtSearch.Text
-                $statusLabel.Text = "Moved entry #$movedEntryId to '📂 Unassigned'."
+                $statusLabel.Text = "Moved $countLabel to '📂 Unassigned'."
                 return
             }
             if ($tId -lt 0) {
@@ -3579,16 +3891,18 @@ $treeGroups.Add_DragDrop({
                 return
             }
         }
+
         $gidParam = if ($null -eq $targetGroupId) { [DBNull]::Value } else { [int]$targetGroupId }
-        $uCmd = $script:conn.CreateCommand()
-        $uCmd.CommandText = "UPDATE entries SET group_id = @gid, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = @id;"
-        $uCmd.Parameters.AddWithValue("@gid", $gidParam) | Out-Null
-        $uCmd.Parameters.AddWithValue("@id", $movedEntryId) | Out-Null
-        $uCmd.ExecuteNonQuery() | Out-Null
+        foreach ($eid in $movedIds) {
+            $uCmd = $script:conn.CreateCommand()
+            $uCmd.CommandText = "UPDATE entries SET group_id = @gid, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = @id;"
+            $uCmd.Parameters.AddWithValue("@gid", $gidParam) | Out-Null
+            $uCmd.Parameters.AddWithValue("@id", $eid) | Out-Null
+            $uCmd.ExecuteNonQuery() | Out-Null
+        }
         $script:selectedGroupId = $targetGroupId
         Update-Grid -Filter $txtSearch.Text
-        $destName = Get-GroupFullPath -GroupId $targetGroupId
-        $statusLabel.Text = "Moved entry #$movedEntryId to '$destName'."
+        $statusLabel.Text = "Moved $countLabel to '$(Get-GroupFullPath -GroupId $targetGroupId)'."
     })
 
 function Format-ByteSize {
@@ -3682,10 +3996,7 @@ function Show-AttachmentPreviewDialog {
         $btnCopyPrev.Add_Click({
                 if (-not [string]::IsNullOrEmpty($txtPrev.Text)) {
                     [System.Windows.Forms.Clipboard]::SetText($txtPrev.Text)
-                    $statusLabel.Text = "Copied text from '$FileName' (clears in ${ClipboardSecs}s)..."
-                    $clipTimer.Stop()
-                    $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                    $clipTimer.Start()
+                    Start-ClipboardCountdown -MessagePrefix "Copied text from '$FileName'"
                 }
             })
         $prevForm.Controls.Add($btnCopyPrev)
@@ -3958,8 +4269,6 @@ function Show-EntryDialog {
     [void]$entryTabs.TabPages.Add($tabMain)
     [void]$entryTabs.TabPages.Add($tabExtra)
     $dlg.Controls.Add($entryTabs)
-
-    # --- TAB 1: GENERAL ---
     $lblG = New-Object System.Windows.Forms.Label; $lblG.Text = "Group:"; $lblG.Location = "10,14"; $lblG.Size = "78,20"; $lblG.ForeColor = $t.Muted
     $cmbG = New-Object System.Windows.Forms.ComboBox
     $cmbG.Location = "92,11"; $cmbG.Size = "390,25"; $cmbG.DropDownStyle = "DropDownList"; $cmbG.FlatStyle = "Flat"; $cmbG.BackColor = $t.Surface; $cmbG.ForeColor = $t.Text
@@ -4062,22 +4371,187 @@ function Show-EntryDialog {
     $lblUrl = New-Object System.Windows.Forms.Label; $lblUrl.Text = "URL:"; $lblUrl.Location = "10,222"; $lblUrl.Size = "78,20"; $lblUrl.ForeColor = $t.Muted
     $txtUrl = New-Object System.Windows.Forms.TextBox; $txtUrl.Location = "92,219"; $txtUrl.Size = "390,24"; $txtUrl.Text = $initUrl; $txtUrl.BorderStyle = "FixedSingle"; $txtUrl.BackColor = $t.Surface; $txtUrl.ForeColor = $t.Text
     $lblTotp = New-Object System.Windows.Forms.Label; $lblTotp.Text = "2FA Secret:"; $lblTotp.Location = "10,254"; $lblTotp.Size = "78,20"; $lblTotp.ForeColor = $t.Muted
-    $txtTotp = New-Object System.Windows.Forms.TextBox; $txtTotp.Location = "92,251"; $txtTotp.Size = "330,24"; $txtTotp.Text = $initTotp; $txtTotp.BorderStyle = "FixedSingle"; $txtTotp.BackColor = $t.Surface; $txtTotp.ForeColor = $t.Text
+    $txtTotp = New-Object System.Windows.Forms.TextBox; $txtTotp.Location = "92,251"; $txtTotp.Size = "224,24"; $txtTotp.Text = $initTotp; $txtTotp.BorderStyle = "FixedSingle"; $txtTotp.BackColor = $t.Surface; $txtTotp.ForeColor = $t.Text
     $txtTotp.UseSystemPasswordChar = $true
+
+    $btnScanTotp = New-Object System.Windows.Forms.Button; $btnScanTotp.Text = "Scan"; $btnScanTotp.Location = "322,250"; $btnScanTotp.Size = "50,26"
+    Style-DialogButton -Btn $btnScanTotp -Role "Subtle"
+    $btnScanTotp.Add_Click({
+            $dlg.Hide()
+            Start-Sleep -Milliseconds 200
+            try {
+                $captured = [MiniPass.ScreenCaptureOverlay]::CaptureRegion()
+                if ($null -ne $captured) {
+                    $decoded = [MiniPass.PureQrDecoder]::Decode($captured)
+                    $captured.Dispose()
+                    if ([string]::IsNullOrWhiteSpace($decoded)) {
+                        [System.Windows.Forms.MessageBox]::Show("QR Decode Failed:`n$([MiniPass.PureQrDecoder]::LastError)", "Scan QR", "OK", "Warning") | Out-Null
+                    }
+                    else {
+                        $txtTotp.Text = $decoded
+                    }
+                }
+            }
+            finally {
+                $dlg.Show()
+                $dlg.Activate()
+            }
+        })
+
+    $btnQrTotp = New-Object System.Windows.Forms.Button; $btnQrTotp.Text = "QR"; $btnQrTotp.Location = "378,250"; $btnQrTotp.Size = "44,26"
+    Style-DialogButton -Btn $btnQrTotp -Role "Subtle"
+    $btnQrTotp.Add_Click({
+            if ([string]::IsNullOrWhiteSpace($txtTotp.Text)) {
+                [System.Windows.Forms.MessageBox]::Show("Enter a 2FA secret or otpauth:// URI first.", "No 2FA Secret", "OK", "Information") | Out-Null
+                return
+            }
+            Show-TotpQrDialog -Title $txtT.Text.Trim() -Account $txtU.Text.Trim() -RawSecret $txtTotp.Text
+        })
+
     $btnShowTotp = New-Object System.Windows.Forms.Button; $btnShowTotp.Text = "Show"; $btnShowTotp.Location = "428,250"; $btnShowTotp.Size = "54,26"
     Style-DialogButton -Btn $btnShowTotp -Role "Default"
     $btnShowTotp.Add_Click({
             $txtTotp.UseSystemPasswordChar = -not $txtTotp.UseSystemPasswordChar
             $btnShowTotp.Text = if ($txtTotp.UseSystemPasswordChar) { "Show" } else { "Hide" }
         })
+	$txtTotp.AllowDrop = $true
+    $tabMain.AllowDrop = $true
+
+        $qrDragEnter = {
+        param($sender, $e)
+        $formats = $e.Data.GetFormats()
+        if ($formats -contains "FileDrop" -or
+            $formats -contains "Bitmap" -or
+            $formats -contains "DeviceIndependentBitmap" -or
+            $formats -contains "HTML Format" -or
+            $formats -contains "UniformResourceLocatorW" -or
+            $formats -contains "UniformResourceLocator" -or
+            $formats -contains "Text") {
+            $e.Effect = [System.Windows.Forms.DragDropEffects]::Copy
+        }
+        else {
+            $e.Effect = [System.Windows.Forms.DragDropEffects]::None
+        }
+    }
+
+    $qrDragDrop = {
+        param($sender, $e)
+        $bmp = $null
+        try {
+            $formats = $e.Data.GetFormats()
+            if ($formats -contains "FileDrop") {
+                $files = [string[]]$e.Data.GetData("FileDrop")
+                if ($null -ne $files -and $files.Count -gt 0 -and (Test-Path -LiteralPath $files[0])) {
+                    $bmp = New-Object System.Drawing.Bitmap($files[0])
+                }
+            }
+            elseif ($formats -contains "Bitmap") {
+                $rawImg = $e.Data.GetData("Bitmap")
+                if ($null -ne $rawImg) { $bmp = New-Object System.Drawing.Bitmap($rawImg) }
+            }
+            elseif ($formats -contains "DeviceIndependentBitmap") {
+                $dibStream = $e.Data.GetData("DeviceIndependentBitmap") -as [System.IO.MemoryStream]
+                if ($null -ne $dibStream) {
+                    $dibBytes = $dibStream.ToArray()
+                    $headerSize = [BitConverter]::ToInt32($dibBytes, 0)
+                    $width = [BitConverter]::ToInt32($dibBytes, 4)
+                    $height = [BitConverter]::ToInt32($dibBytes, 8)
+                    $bpp = [BitConverter]::ToInt16($dibBytes, 14)
+                    if ($width -gt 0 -and $height -ne 0 -and ($bpp -eq 24 -or $bpp -eq 32)) {
+                        $bmpFileSize = 14 + $dibBytes.Length
+                        $fullBmp = New-Object byte[] $bmpFileSize
+                        $fullBmp[0] = 0x42; $fullBmp[1] = 0x4D
+                        [BitConverter]::GetBytes($bmpFileSize).CopyTo($fullBmp, 2)
+                        [BitConverter]::GetBytes(14 + $headerSize).CopyTo($fullBmp, 10)
+                        [Buffer]::BlockCopy($dibBytes, 0, $fullBmp, 14, $dibBytes.Length)
+                        $ms = New-Object System.IO.MemoryStream(, $fullBmp)
+                        $bmp = New-Object System.Drawing.Bitmap($ms)
+                        $ms.Dispose()
+                    }
+                }
+            }
+
+            # Handle browser drags (HTML <img src="data:image/...;base64,..."> or URL)
+            if ($null -eq $bmp) {
+                $imgSrc = $null
+                if ($formats -contains "HTML Format") {
+                    $html = [string]$e.Data.GetData("HTML Format")
+                    if ($html -match '<img[^>]+src=["'']([^"'']+)["'']') {
+                        $imgSrc = $Matches[1]
+                    }
+                }
+                if ([string]::IsNullOrWhiteSpace($imgSrc) -and ($formats -contains "UniformResourceLocatorW")) {
+                    $uStream = $e.Data.GetData("UniformResourceLocatorW") -as [System.IO.MemoryStream]
+                    if ($null -ne $uStream) {
+                        $imgSrc = ([System.Text.Encoding]::Unicode.GetString($uStream.ToArray())).Trim([char]0)
+                    }
+                }
+                if ([string]::IsNullOrWhiteSpace($imgSrc) -and ($formats -contains "Text")) {
+                    $imgSrc = ([string]$e.Data.GetData("Text")).Trim()
+                }
+
+                if (-not [string]::IsNullOrWhiteSpace($imgSrc)) {
+                    if ($imgSrc -match '^data:image/[^;]+;base64,(.+)$') {
+                        [byte[]]$imgBytes = [Convert]::FromBase64String($Matches[1])
+                        $ms = New-Object System.IO.MemoryStream(, $imgBytes)
+                        $bmp = New-Object System.Drawing.Bitmap($ms)
+                        $ms.Dispose()
+                    }
+                    elseif ($imgSrc -match '^https?://') {
+                        $wc = New-Object System.Net.WebClient
+                        [byte[]]$imgBytes = $wc.DownloadData($imgSrc)
+                        $wc.Dispose()
+                        $ms = New-Object System.IO.MemoryStream(, $imgBytes)
+                        $bmp = New-Object System.Drawing.Bitmap($ms)
+                        $ms.Dispose()
+                    }
+                }
+            }
+
+            if ($null -ne $bmp) {
+                $decoded = [MiniPass.PureQrDecoder]::Decode($bmp)
+                if ([string]::IsNullOrWhiteSpace($decoded)) {
+                    [System.Windows.Forms.MessageBox]::Show("QR Decode Failed:`n$([MiniPass.PureQrDecoder]::LastError)", "QR Image Drop", "OK", "Warning") | Out-Null
+                }
+                else {
+                    $txtTotp.Text = $decoded
+                }
+            }
+            else {
+                [System.Windows.Forms.MessageBox]::Show("Could not read an image from the dropped item. If the site uses an SVG/Canvas QR code, click the 'Scan' button instead.", "QR Drop", "OK", "Information") | Out-Null
+            }
+        }
+        catch {
+            [System.Windows.Forms.MessageBox]::Show("Failed to read dropped QR image:`n$($PSItem.Exception.Message)", "QR Image Drop Error", "OK", "Error") | Out-Null
+        }
+        finally {
+            if ($null -ne $bmp) { $bmp.Dispose() }
+        }
+    }
+
+
+    $enableDropRecursive = {
+        param([System.Windows.Forms.Control]$Ctrl)
+        try {
+            $Ctrl.AllowDrop = $true
+            $Ctrl.Add_DragEnter($qrDragEnter)
+            $Ctrl.Add_DragOver($qrDragEnter)
+            $Ctrl.Add_DragDrop($qrDragDrop)
+        }
+        catch { }
+        foreach ($child in $Ctrl.Controls) {
+            & $enableDropRecursive $child
+        }
+    }
+    & $enableDropRecursive $dlg
+
     $lblN = New-Object System.Windows.Forms.Label; $lblN.Text = "Notes:"; $lblN.Location = "10,286"; $lblN.Size = "78,20"; $lblN.ForeColor = $t.Muted
     $txtN = New-Object System.Windows.Forms.TextBox; $txtN.Location = "92,283"; $txtN.Size = "390,46"; $txtN.Multiline = $true; $txtN.AcceptsReturn = $true; $txtN.ScrollBars = "Vertical"; $txtN.Text = $initNotes; $txtN.BorderStyle = "FixedSingle"; $txtN.BackColor = $t.Surface; $txtN.ForeColor = $t.Text
     $tabMain.Controls.AddRange(@(
             $lblG, $cmbG, $lblT, $txtT, $lblU, $txtU, $lblP, $txtP, $btnShow, $btnGen,
             $lblStrengthTitle, $pnlStrengthBg, $lblStrengthVal, $lblLen, $numLen, $chkUpper, $chkLower, $chkNum, $chkSym, $chkEasy,
-            $lblCharset, $txtCharset, $lblUrl, $txtUrl, $lblTotp, $txtTotp, $btnShowTotp, $lblN, $txtN
+            $lblCharset, $txtCharset, $lblUrl, $txtUrl, $lblTotp, $txtTotp, $btnScanTotp, $btnQrTotp, $btnShowTotp, $lblN, $txtN
         ))
-    # --- TAB 2: EXTRA FIELDS & ATTACHMENTS ---
     $updateExtraTabTitle = {
         $tabExtra.Text = "Extra Fields ($($lvFields.Items.Count)) & Attachments ($($lvAtts.Items.Count))"
     }
@@ -4121,10 +4595,7 @@ function Show-EntryDialog {
             $valToCopy = $sel.SubItems[1].Text
             if (-not [string]::IsNullOrEmpty($valToCopy)) {
                 [System.Windows.Forms.Clipboard]::SetText($valToCopy)
-                $statusLabel.Text = "Copied field '$($sel.Text)' (clears in ${ClipboardSecs}s)..."
-                $clipTimer.Stop()
-                $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                $clipTimer.Start()
+                Start-ClipboardCountdown -MessagePrefix "Copied field '$($sel.Text)'"
             }
         })
     $btnDelField.Add_Click({
@@ -4214,7 +4685,6 @@ function Show-EntryDialog {
     $txtUrl.Add_TextChanged($markEntryDirty)
     $txtTotp.Add_TextChanged($markEntryDirty)
     $txtN.Add_TextChanged($markEntryDirty)
-    # --- SHARED FOOTER BUTTONS ---
     $btnHistory = New-Object System.Windows.Forms.Button; $btnHistory.Text = "History"; $btnHistory.Location = "12,422"; $btnHistory.Size = "80,32"; $btnHistory.Visible = $isEdit
     Style-DialogButton -Btn $btnHistory -Role "Subtle"
     $btnHistory.Add_Click({
@@ -4548,10 +5018,7 @@ function Show-QuickViewDialog {
         param([string]$Val, [string]$LabelName)
         if (-not [string]::IsNullOrEmpty($Val)) {
             [System.Windows.Forms.Clipboard]::SetText($Val)
-            $statusLabel.Text = "Copied $LabelName for '$title' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied $LabelName for '$title'"
         }
     }
 
@@ -4578,8 +5045,12 @@ function Show-QuickViewDialog {
     $btnQvCopyUrl.Add_Click({ & $copyValHelper $url "URL" })
 
     $lblQvTotpTitle = New-Object System.Windows.Forms.Label; $lblQvTotpTitle.Text = "Live 2FA:"; $lblQvTotpTitle.Location = "18,176"; $lblQvTotpTitle.Size = "85,22"; $lblQvTotpTitle.ForeColor = $t.Muted
-    $lblQvTotpVal = New-Object System.Windows.Forms.Label; $lblQvTotpVal.Location = "108,173"; $lblQvTotpVal.Size = "315,26"; $lblQvTotpVal.Font = New-Object System.Drawing.Font("Consolas", 14, [System.Drawing.FontStyle]::Bold); $lblQvTotpVal.ForeColor = $t.AccentText
+    $lblQvTotpVal = New-Object System.Windows.Forms.Label; $lblQvTotpVal.Location = "108,173"; $lblQvTotpVal.Size = "255,26"; $lblQvTotpVal.Font = New-Object System.Drawing.Font("Consolas", 14, [System.Drawing.FontStyle]::Bold); $lblQvTotpVal.ForeColor = $t.AccentText
     $btnQvCopyTotp = New-Object System.Windows.Forms.Button; $btnQvCopyTotp.Text = "Copy"; $btnQvCopyTotp.Location = "429,172"; $btnQvCopyTotp.Size = "60,26"; Style-DialogButton -Btn $btnQvCopyTotp -Role "Subtle"
+	$btnQvQr = New-Object System.Windows.Forms.Button; $btnQvQr.Text = "QR"; $btnQvQr.Location = "369,172"; $btnQvQr.Size = "54,26"; Style-DialogButton -Btn $btnQvQr -Role "Default"
+    $btnQvQr.Enabled = (-not [string]::IsNullOrWhiteSpace($totpSec))
+    $btnQvQr.Add_Click({ Show-TotpQrDialog -Title $title -Account $user -RawSecret $totpSec })
+    $qvForm.Controls.Add($btnQvQr)
     $btnQvCopyTotp.Enabled = (-not [string]::IsNullOrWhiteSpace($totpSec))
     $script:qvCurrentCode = ""
     $updateQvTotp = {
@@ -4897,10 +5368,7 @@ $copyPasswordAction = {
             $plain = Unprotect-FieldBox -Box $ent.password -Key $script:aesKey
             [System.Windows.Forms.Clipboard]::SetText($plain)
             $plain = $null
-            $statusLabel.Text = "Copied PASSWORD for '$title' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied PASSWORD for '$title'"
             & $invokePostCopyMinimize
         }
         return
@@ -4914,10 +5382,7 @@ $copyPasswordAction = {
         $plain = Unprotect-Secret -Cipher ([byte[]]$r["encrypted_password"]) -IV ([byte[]]$r["iv"]) -Key $script:aesKey
         [System.Windows.Forms.Clipboard]::SetText($plain)
         $plain = $null
-        $statusLabel.Text = "Copied PASSWORD for '$title' (clears in ${ClipboardSecs}s)..."
-        $clipTimer.Stop()
-        $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-        $clipTimer.Start()
+        Start-ClipboardCountdown -MessagePrefix "Copied PASSWORD for '$title'"
         & $invokePostCopyMinimize
     }
     $r.Close()
@@ -4939,10 +5404,7 @@ $copyUsernameAction = {
             }
             else {
                 [System.Windows.Forms.Clipboard]::SetText($username)
-                $statusLabel.Text = "Copied USERNAME for '$title' (clears in ${ClipboardSecs}s)..."
-                $clipTimer.Stop()
-                $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                $clipTimer.Start()
+                Start-ClipboardCountdown -MessagePrefix "Copied USERNAME for '$title'"
                 & $invokePostCopyMinimize
             }
             $username = $null
@@ -4961,10 +5423,7 @@ $copyUsernameAction = {
         }
         else {
             [System.Windows.Forms.Clipboard]::SetText($username)
-            $statusLabel.Text = "Copied USERNAME for '$title' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied USERNAME for '$title'"
             & $invokePostCopyMinimize
         }
         $username = $null
@@ -4993,10 +5452,7 @@ $copyTotpAction = {
             }
             else {
                 [System.Windows.Forms.Clipboard]::SetText($totpRes.Code)
-                $statusLabel.Text = "Copied 2FA code $($totpRes.Code) for '$title' ($($totpRes.Remaining)s left, clears in ${ClipboardSecs}s)..."
-                $clipTimer.Stop()
-                $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                $clipTimer.Start()
+                Start-ClipboardCountdown -MessagePrefix "Copied 2FA code $($totpRes.Code) for '$title' ($($totpRes.Remaining)s left)"
                 & $invokePostCopyMinimize
             }
         }
@@ -5020,10 +5476,7 @@ $copyTotpAction = {
             }
             else {
                 [System.Windows.Forms.Clipboard]::SetText($totpRes.Code)
-                $statusLabel.Text = "Copied 2FA code $($totpRes.Code) for '$title' ($($totpRes.Remaining)s left, clears in ${ClipboardSecs}s)..."
-                $clipTimer.Stop()
-                $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                $clipTimer.Start()
+                Start-ClipboardCountdown -MessagePrefix "Copied 2FA code $($totpRes.Code) for '$title' ($($totpRes.Remaining)s left)"
                 & $invokePostCopyMinimize
             }
         }
@@ -5141,10 +5594,7 @@ function Show-TotpPopup {
     $btnCopyNow.Add_Click({
             if (-not [string]::IsNullOrEmpty($script:liveRawCode)) {
                 [System.Windows.Forms.Clipboard]::SetText($script:liveRawCode)
-                $statusLabel.Text = "Copied 2FA code $($script:liveRawCode) for '$EntryTitle' (clears in ${ClipboardSecs}s)..."
-                $clipTimer.Stop()
-                $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                $clipTimer.Start()
+                Start-ClipboardCountdown -MessagePrefix "Copied 2FA code $($script:liveRawCode) for '$EntryTitle'"
                 $btnCopyNow.Text = "Copied!"
             }
         })
@@ -5166,6 +5616,845 @@ function Show-TotpPopup {
     [void]$totpForm.ShowDialog()
     $totpForm.Dispose()
 }
+if (-not ('MiniPass.QrEncoder' -as [type])) {
+    Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Text;
+
+namespace MiniPass {
+    public static class QrEncoder {
+        private static readonly int[] Cap = { 0, 17, 32, 53, 78, 106, 134 };
+        private static readonly int[] TotalCodewords = { 0, 26, 44, 70, 100, 134, 172 };
+        private static readonly int[] EccCodewords = { 0, 7, 10, 15, 20, 26, 36 };
+        private static readonly int[][] AlignPos = {
+            new int[0], new int[0], new int[]{6,18}, new int[]{6,22}, new int[]{6,26}, new int[]{6,30}, new int[]{6,34}
+        };
+
+        public static Bitmap Render(string text, int scale) {
+        byte[] data = Encoding.UTF8.GetBytes(text);
+        int ver = 1;
+        while (ver <= 6 && data.Length > Cap[ver]) ver++;
+        if (ver > 6) throw new ArgumentException("2FA URI exceeds offline QR capacity.");
+
+        int size = 17 + ver * 4;
+        bool[,] mod = new bool[size, size];
+        bool[,] isFunc = new bool[size, size];
+
+        DrawFinder(mod, isFunc, 0, 0);
+        DrawFinder(mod, isFunc, size - 7, 0);
+        DrawFinder(mod, isFunc, 0, size - 7);
+
+        int[] ap = AlignPos[ver];
+        foreach (int r in ap) foreach (int c in ap) {
+            if ((r == 6 && c == 6) || (r == 6 && c == size - 7) || (r == size - 7 && c == 6)) continue;
+            DrawAlign(mod, isFunc, c, r);
+        }
+
+        for (int i = 8; i < size - 8; i++) {
+            mod[6, i] = mod[i, 6] = (i % 2 == 0);
+            isFunc[6, i] = isFunc[i, 6] = true;
+        }
+        mod[size - 8, 8] = true; isFunc[size - 8, 8] = true;
+        for (int i = 0; i < 9; i++) { isFunc[8, i] = isFunc[i, 8] = true; }
+        for (int i = 0; i < 8; i++) { isFunc[8, size - 1 - i] = isFunc[size - 1 - i, 8] = true; }
+
+        int dataCap = TotalCodewords[ver] - EccCodewords[ver];
+        List<int> bits = new List<int>();
+        AddBits(bits, 0x4, 4);
+        AddBits(bits, data.Length, 8);
+        foreach (byte b in data) AddBits(bits, b, 8);
+        AddBits(bits, 0, Math.Min(4, dataCap * 8 - bits.Count));
+        while (bits.Count % 8 != 0) bits.Add(0);
+
+        byte[] cw = new byte[dataCap];
+        for (int i = 0; i < bits.Count / 8; i++) {
+            int v = 0;
+            for (int b = 0; b < 8; b++) v = (v << 1) | bits[i * 8 + b];
+            cw[i] = (byte)v;
+        }
+        byte[] pad = { 0xEC, 0x11 };
+        for (int i = bits.Count / 8, p = 0; i < dataCap; i++, p++) cw[i] = pad[p % 2];
+
+        byte[] ecc = ComputeRs(cw, EccCodewords[ver]);
+        List<byte> allCw = new List<byte>(cw);
+        allCw.AddRange(ecc);
+
+        int bitIdx = 0;
+        bool up = true;
+        for (int right = size - 1; right >= 1; right -= 2) {
+            if (right == 6) right = 5;
+            for (int vert = 0; vert < size; vert++) {
+                int y = up ? size - 1 - vert : vert;
+                for (int j = 0; j < 2; j++) {
+                    int x = right - j;
+                    if (!isFunc[y, x]) {
+                        bool bit = false;
+                        if (bitIdx < allCw.Count * 8)
+                            bit = ((allCw[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) != 0;
+                        bitIdx++;
+                        mod[y, x] = bit ^ (((x + y) % 2) == 0);
+                    }
+                }
+            }
+            up = !up;
+        }
+
+        // Format info for ECC Level L (01), Mask 0 (000) -> 0x77C4
+        int fmt = 0x77C4;
+        for (int i = 0; i <= 5; i++) mod[8, i] = ((fmt >> i) & 1) != 0;
+        mod[8, 7] = ((fmt >> 6) & 1) != 0;
+        mod[8, 8] = ((fmt >> 7) & 1) != 0;
+        mod[7, 8] = ((fmt >> 8) & 1) != 0;
+        for (int i = 9; i < 15; i++) mod[14 - i, 8] = ((fmt >> i) & 1) != 0;
+        for (int i = 0; i < 8; i++) mod[size - 1 - i, 8] = ((fmt >> i) & 1) != 0;
+        for (int i = 8; i < 15; i++) mod[8, size - 15 + i] = ((fmt >> i) & 1) != 0;
+
+        int quiet = 4;
+        int px = (size + quiet * 2) * scale;
+        Bitmap bmp = new Bitmap(px, px);
+        using (Graphics g = Graphics.FromImage(bmp)) {
+            g.Clear(Color.White);
+            for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++)
+                    if (mod[y, x])
+                        g.FillRectangle(Brushes.Black, (x + quiet) * scale, (y + quiet) * scale, scale, scale);
+        }
+        return bmp;
+    }
+
+    private static void DrawFinder(bool[,] m, bool[,] f, int x, int y) {
+        for (int dy = -1; dy <= 7; dy++) for (int dx = -1; dx <= 7; dx++) {
+            int xx = x + dx, yy = y + dy;
+            if (xx < 0 || yy < 0 || xx >= m.GetLength(0) || yy >= m.GetLength(0)) continue;
+            f[yy, xx] = true;
+            m[yy, xx] = (dx >= 0 && dx <= 6 && dy >= 0 && dy <= 6) &&
+                        (dx == 0 || dx == 6 || dy == 0 || dy == 6 || (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4));
+        }
+    }
+    private static void DrawAlign(bool[,] m, bool[,] f, int cx, int cy) {
+        for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+            f[cy + dy, cx + dx] = true;
+            m[cy + dy, cx + dx] = Math.Max(Math.Abs(dx), Math.Abs(dy)) != 1;
+        }
+    }
+    private static void AddBits(List<int> list, int val, int len) {
+        for (int i = len - 1; i >= 0; i--) list.Add((val >> i) & 1);
+    }
+    private static byte[] ComputeRs(byte[] data, int degree) {
+        byte[] poly = new byte[degree]; poly[degree - 1] = 1;
+        byte root = 1;
+        for (int i = 0; i < degree; i++) {
+            for (int j = 0; j < degree; j++) {
+                poly[j] = Mul(poly[j], root);
+                if (j + 1 < degree) poly[j] ^= poly[j + 1];
+            }
+            root = Mul(root, 0x02);
+        }
+        byte[] rem = new byte[degree];
+        foreach (byte b in data) {
+            byte factor = (byte)(b ^ rem[0]);
+            Array.Copy(rem, 1, rem, 0, degree - 1);
+            rem[degree - 1] = 0;
+            for (int i = 0; i < degree; i++) rem[i] ^= Mul(poly[i], factor);
+        }
+        return rem;
+    }
+    private static byte Mul(byte x, byte y) {
+        int z = 0;
+        for (int i = 7; i >= 0; i--) {
+            z = (z << 1) ^ ((z >> 7) * 0x11D);
+            z ^= ((y >> i) & 1) * x;
+        }
+        return (byte)z;
+    }
+}
+}
+'@
+}
+
+if (-not ('MiniPass.PureQrDecoder' -as [type])) {
+    Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Forms;
+
+namespace MiniPass {
+    public static class PureQrDecoder {
+        public static string LastError = "";
+
+        private static readonly int[][] AlignCoords = new int[][] {
+            null, new int[0], new int[] { 6, 18 }, new int[] { 6, 22 }, new int[] { 6, 26 },
+            new int[] { 6, 30 }, new int[] { 6, 34 }, new int[] { 6, 22, 38 },
+            new int[] { 6, 24, 42 }, new int[] { 6, 26, 46 }, new int[] { 6, 28, 50 }
+        };
+
+        private static readonly int[][] DataCodewordsTable = new int[][] {
+            null,
+            new int[] { 16, 19, 9, 13 }, new int[] { 28, 34, 16, 22 }, new int[] { 44, 55, 26, 34 },
+            new int[] { 64, 80, 36, 48 }, new int[] { 86, 108, 46, 62 }, new int[] { 108, 136, 60, 76 },
+            new int[] { 124, 156, 66, 88 }, new int[] { 154, 194, 86, 110 }, new int[] { 182, 232, 100, 132 },
+            new int[] { 216, 274, 122, 154 }
+        };
+
+        private static readonly int[][] BlockCountTable = new int[][] {
+            null,
+            new int[] { 1, 1, 1, 1 }, new int[] { 1, 1, 1, 1 }, new int[] { 1, 1, 2, 2 },
+            new int[] { 2, 1, 4, 2 }, new int[] { 2, 1, 4, 4 }, new int[] { 4, 2, 4, 4 },
+            new int[] { 4, 2, 5, 6 }, new int[] { 4, 2, 6, 6 }, new int[] { 5, 2, 8, 8 },
+            new int[] { 5, 4, 8, 8 }
+        };
+
+        public static string Decode(Bitmap bmp) {
+            LastError = "";
+            int w = bmp.Width, h = bmp.Height;
+            bool[,] dark = Binarize(bmp, w, h);
+
+            string res = TryDecodePolarity(dark, w, h);
+            if (!string.IsNullOrEmpty(res)) return res;
+
+            bool[,] inv = new bool[w, h];
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                    inv[x, y] = !dark[x, y];
+
+            res = TryDecodePolarity(inv, w, h);
+            if (!string.IsNullOrEmpty(res)) return res;
+
+            if (string.IsNullOrEmpty(LastError))
+                LastError = "Could not decode QR code from captured region (" + w + "x" + h + ").";
+            return null;
+        }
+        private static string TryDecodePolarity(bool[,] dark, int w, int h) {
+            PointF tl, tr, bl;
+            float modSize;
+            if (!LocateFinderPatterns(dark, w, h, out tl, out tr, out bl, out modSize))
+                return null;
+
+            float spanPx = (Distance(tl, tr) + Distance(tl, bl)) / 2f;
+            int estDim = (int)Math.Round(spanPx / modSize) + 7;
+            int estVer = (int)Math.Round((estDim - 17) / 4.0);
+
+            for (int vOffset = 0; vOffset <= 2; vOffset++) {
+                int version = estVer + (vOffset == 0 ? 0 : (vOffset == 1 ? -1 : 1));
+                if (version < 1 || version > 10) continue;
+                int dim = 17 + 4 * version;
+
+                float stepX = (tr.X - tl.X) / (dim - 7f);
+                float stepY = (bl.Y - tl.Y) / (dim - 7f);
+                float originX = tl.X - 3f * stepX;
+                float originY = tl.Y - 3f * stepY;
+
+                bool[,] grid = new bool[dim, dim];
+                for (int r = 0; r < dim; r++) {
+                    int py = Math.Min(h - 1, Math.Max(0, (int)Math.Round(originY + r * stepY)));
+                    for (int c = 0; c < dim; c++) {
+                        int px = Math.Min(w - 1, Math.Max(0, (int)Math.Round(originX + c * stepX)));
+                        grid[r, c] = dark[px, py];
+                    }
+                }
+
+                int formatInfo = ReadFormatInfo(grid, dim);
+                int ecBits = (formatInfo >> 3) & 0x03;
+                int mask = formatInfo & 0x07;
+
+                bool[,] isFunc = BuildFunctionMask(version, dim);
+                int[] maskOrder = new int[] { mask, 0, 1, 2, 3, 4, 5, 6, 7 };
+                int[] ecOrder = new int[] { ecBits, 0, 1, 3, 2 };
+
+                foreach (int m in maskOrder) {
+                    byte[] rawCodewords = ReadCodewords(grid, isFunc, dim, m);
+                    foreach (int ec in ecOrder) {
+                        byte[] dataBytes = Deinterleave(rawCodewords, version, ec);
+                        string text = ParseBitStream(dataBytes, version);
+                        if (!string.IsNullOrEmpty(text) &&
+                            (text.StartsWith("otpauth://", StringComparison.OrdinalIgnoreCase) ||
+                             (text.Length >= 8 && IsPrintableAscii(text) && !IsAllDigits(text)))) {
+                            return text;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static bool IsPrintableAscii(string s) {
+            if (s.Length < 4) return false;
+            foreach (char c in s) if (c < 32 || c > 126) return false;
+            return true;
+        }
+
+        private static bool IsAllDigits(string s) {
+            foreach (char c in s) if (c < '0' || c > '9') return false;
+            return true;
+        }
+
+        private static bool[,] Binarize(Bitmap bmp, int w, int h) {
+            bool[,] dark = new bool[w, h];
+            byte[,] gray = new byte[w, h];
+            int minG = 255, maxG = 0;
+
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try {
+                int stride = bd.Stride;
+                byte[] buf = new byte[stride * h];
+                Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                for (int y = 0; y < h; y++) {
+                    int row = y * stride;
+                    for (int x = 0; x < w; x++) {
+                        int i = row + x * 4;
+                        byte g = (byte)((buf[i + 2] * 77 + buf[i + 1] * 150 + buf[i] * 29) >> 8);
+                        gray[x, y] = g;
+                        if (g < minG) minG = g;
+                        if (g > maxG) maxG = g;
+                    }
+                }
+            }
+            finally { bmp.UnlockBits(bd); }
+
+            byte thresh = (byte)((minG + maxG) / 2);
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                    dark[x, y] = gray[x, y] < thresh;
+
+            return dark;
+        }
+        private static bool LocateFinderPatterns(bool[,] dark, int w, int h,
+            out PointF tl, out PointF tr, out PointF bl, out float modSize) {
+            tl = tr = bl = PointF.Empty;
+            modSize = 0;
+            var clusters = new List<float[]>();
+
+            for (int y = 0; y < h; y++) {
+                int[] state = new int[5];
+                int idx = 0;
+                for (int x = 0; x < w; x++) {
+                    bool isDark = dark[x, y];
+                    if (isDark == (idx % 2 == 0)) {
+                        state[idx]++;
+                    }
+                    else {
+                        if (idx == 4) {
+                            if (CheckRatio(state)) {
+                                float total = state[0] + state[1] + state[2] + state[3] + state[4];
+                                float cx = x - state[4] - state[3] - state[2] / 2f;
+                                float cy;
+                                if (VerifyVertical(dark, w, h, (int)cx, y, out cy)) {
+                                    AddCandidate(clusters, new PointF(cx, cy), total / 7f);
+                                }
+                            }
+                            state[0] = state[2]; state[1] = state[3]; state[2] = state[4];
+                            state[3] = 1; state[4] = 0; idx = 3;
+                        }
+                        else {
+                            idx++;
+                            state[idx] = 1;
+                        }
+                    }
+                }
+            }
+
+            if (clusters.Count < 3) return false;
+
+            clusters.Sort((a, b) => b[3].CompareTo(a[3]));
+            int limit = Math.Min(20, clusters.Count);
+            var pts = new PointF[limit];
+            var mods = new float[limit];
+            for (int i = 0; i < limit; i++) {
+                float cnt = clusters[i][3];
+                pts[i] = new PointF(clusters[i][0] / cnt, clusters[i][1] / cnt);
+                mods[i] = clusters[i][2] / cnt;
+            }
+
+            float bestErr = float.MaxValue;
+            int bestTl = -1, bestTr = -1, bestBl = -1;
+
+            for (int i = 0; i < limit; i++) {
+                for (int j = 0; j < limit; j++) {
+                    if (j == i) continue;
+                    for (int k = 0; k < limit; k++) {
+                        if (k == i || k == j) continue;
+
+                        float vxX = pts[j].X - pts[i].X;
+                        float vxY = pts[j].Y - pts[i].Y;
+                        float vyX = pts[k].X - pts[i].X;
+                        float vyY = pts[k].Y - pts[i].Y;
+
+                        float lenX = (float)Math.Sqrt(vxX * vxX + vxY * vxY);
+                        float lenY = (float)Math.Sqrt(vyX * vyX + vyY * vyY);
+                        if (lenX < mods[i] * 10f || lenY < mods[i] * 10f) continue;
+                        if (vxX <= Math.Abs(vxY) || vyY <= Math.Abs(vyX)) continue;
+
+                        float lenDiff = Math.Abs(lenX - lenY) / Math.Max(lenX, lenY);
+                        float cosAngle = Math.Abs((vxX * vyX + vxY * vyY) / (lenX * lenY));
+                        if (lenDiff > 0.15f || cosAngle > 0.15f) continue;
+
+                        float err = lenDiff + cosAngle;
+                        if (err < bestErr) {
+                            bestErr = err; bestTl = i; bestTr = j; bestBl = k;
+                        }
+                    }
+                }
+            }
+
+            if (bestTl < 0) return false;
+
+            tl = RefineFinderCenter(dark, w, h, pts[bestTl]);
+            tr = RefineFinderCenter(dark, w, h, pts[bestTr]);
+            bl = RefineFinderCenter(dark, w, h, pts[bestBl]);
+            modSize = (mods[bestTl] + mods[bestTr] + mods[bestBl]) / 3f;
+            return true;
+        }
+
+        private static bool CheckRatio(int[] s) {
+            int total = s[0] + s[1] + s[2] + s[3] + s[4];
+            if (total < 7) return false;
+            float unit = total / 7f;
+            float tol = unit * 0.6f;
+            return Math.Abs(s[0] - unit) < tol &&
+                   Math.Abs(s[1] - unit) < tol &&
+                   Math.Abs(s[2] - 3 * unit) < 3 * tol &&
+                   Math.Abs(s[3] - unit) < tol &&
+                   Math.Abs(s[4] - unit) < tol;
+        }
+
+        private static bool VerifyVertical(bool[,] dark, int w, int h, int cx, int startY, out float cy) {
+            cy = 0;
+            if (cx < 0 || cx >= w) return false;
+            int[] s = new int[5];
+            int y = startY;
+            while (y >= 0 && dark[cx, y]) { s[2]++; y--; }
+            if (y < 0) return false;
+            while (y >= 0 && !dark[cx, y]) { s[1]++; y--; }
+            if (y < 0) return false;
+            while (y >= 0 && dark[cx, y]) { s[0]++; y--; }
+
+            y = startY + 1;
+            while (y < h && dark[cx, y]) { s[2]++; y++; }
+            if (y >= h) return false;
+            while (y < h && !dark[cx, y]) { s[3]++; y++; }
+            if (y >= h) return false;
+            while (y < h && dark[cx, y]) { s[4]++; y++; }
+
+            if (!CheckRatio(s)) return false;
+            cy = y - s[4] - s[3] - s[2] / 2f;
+            return true;
+        }
+
+        private static void AddCandidate(List<float[]> clusters, PointF pt, float mod) {
+            for (int i = 0; i < clusters.Count; i++) {
+                float cnt = clusters[i][3];
+                PointF center = new PointF(clusters[i][0] / cnt, clusters[i][1] / cnt);
+                float avgMod = clusters[i][2] / cnt;
+                if (Distance(center, pt) < Math.Max(avgMod, mod) * 2f) {
+                    clusters[i][0] += pt.X; clusters[i][1] += pt.Y;
+                    clusters[i][2] += mod; clusters[i][3] += 1f;
+                    return;
+                }
+            }
+            clusters.Add(new float[] { pt.X, pt.Y, mod, 1f });
+        }
+        private static int ReadFormatInfo(bool[,] grid, int dim) {
+            int bits1 = 0;
+            int[] cols = new int[] { 0, 1, 2, 3, 4, 5, 7, 8 };
+            for (int i = 0; i < 8; i++) bits1 = (bits1 << 1) | (grid[8, cols[i]] ? 1 : 0);
+            int[] rows = new int[] { 7, 5, 4, 3, 2, 1, 0 };
+            for (int i = 0; i < 7; i++) bits1 = (bits1 << 1) | (grid[rows[i], 8] ? 1 : 0);
+
+            int bits2 = 0;
+            for (int i = 0; i < 7; i++) bits2 = (bits2 << 1) | (grid[dim - 1 - i, 8] ? 1 : 0);
+            for (int i = 8; i >= 1; i--) bits2 = (bits2 << 1) | (grid[8, dim - i] ? 1 : 0);
+
+            int bestFmt = 0, bestDist = 16;
+            foreach (int rawBits in new int[] { bits1, bits2 }) {
+                int unmasked = rawBits ^ 0x5412;
+                for (int fmt = 0; fmt < 32; fmt++) {
+                    int bch = fmt << 10;
+                    for (int i = 4; i >= 0; i--)
+                        if (((bch >> (i + 10)) & 1) != 0) bch ^= (0x537 << i);
+                    int code = (fmt << 10) | bch;
+                    int dist = PopCount(code ^ unmasked);
+                    if (dist < bestDist) { bestDist = dist; bestFmt = fmt; }
+                }
+            }
+            return bestFmt;
+        }
+
+        private static bool[,] BuildFunctionMask(int version, int dim) {
+            bool[,] func = new bool[dim, dim];
+            Action<int, int, int, int> mark = (r0, c0, h, w) => {
+                for (int r = Math.Max(0, r0); r < Math.Min(dim, r0 + h); r++)
+                    for (int c = Math.Max(0, c0); c < Math.Min(dim, c0 + w); c++)
+                        func[r, c] = true;
+            };
+            mark(0, 0, 9, 9); mark(0, dim - 8, 9, 8); mark(dim - 8, 0, 8, 9);
+            for (int i = 0; i < dim; i++) { func[6, i] = true; func[i, 6] = true; }
+
+            int[] ac = AlignCoords[version];
+            foreach (int r in ac) {
+                foreach (int c in ac) {
+                    if ((r == 6 && c == 6) || (r == 6 && c == dim - 7) || (r == dim - 7 && c == 6)) continue;
+                    mark(r - 2, c - 2, 5, 5);
+                }
+            }
+            if (version >= 7) { mark(0, dim - 11, 6, 3); mark(dim - 11, 0, 3, 6); }
+            return func;
+        }
+
+        private static byte[] ReadCodewords(bool[,] grid, bool[,] isFunc, int dim, int mask) {
+            var bytes = new List<byte>();
+            int curByte = 0, bitIdx = 0;
+            bool upward = true;
+
+            for (int right = dim - 1; right >= 1; right -= 2) {
+                if (right == 6) right = 5;
+                for (int vert = 0; vert < dim; vert++) {
+                    int r = upward ? (dim - 1 - vert) : vert;
+                    for (int j = 0; j < 2; j++) {
+                        int c = right - j;
+                        if (isFunc[r, c]) continue;
+                        bool bit = grid[r, c] ^ IsMasked(mask, r, c);
+                        curByte = (curByte << 1) | (bit ? 1 : 0);
+                        bitIdx++;
+                        if (bitIdx == 8) { bytes.Add((byte)curByte); curByte = 0; bitIdx = 0; }
+                    }
+                }
+                upward = !upward;
+            }
+            return bytes.ToArray();
+        }
+
+        private static bool IsMasked(int mask, int r, int c) {
+            switch (mask) {
+                case 0: return (r + c) % 2 == 0;
+                case 1: return r % 2 == 0;
+                case 2: return c % 3 == 0;
+                case 3: return (r + c) % 3 == 0;
+                case 4: return ((r / 2) + (c / 3)) % 2 == 0;
+                case 5: return ((r * c) % 2) + ((r * c) % 3) == 0;
+                case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 == 0;
+                case 7: return (((r + c) % 2) + ((r * c) % 3)) % 2 == 0;
+                default: return false;
+            }
+        }
+
+        private static byte[] Deinterleave(byte[] raw, int version, int ecBits) {
+            int totalData = DataCodewordsTable[version][ecBits];
+            int blocks = BlockCountTable[version][ecBits];
+            if (blocks == 1) {
+                byte[] single = new byte[Math.Min(totalData, raw.Length)];
+                Array.Copy(raw, single, single.Length);
+                return single;
+            }
+            int shortBlockData = totalData / blocks;
+            int longBlocks = totalData % blocks;
+            int shortBlocks = blocks - longBlocks;
+
+            byte[] result = new byte[totalData];
+            int rawIdx = 0;
+
+            for (int i = 0; i < shortBlockData; i++) {
+                for (int b = 0; b < blocks; b++) {
+                    int destIdx = b < shortBlocks
+                        ? b * shortBlockData + i
+                        : shortBlocks * shortBlockData + (b - shortBlocks) * (shortBlockData + 1) + i;
+                    if (rawIdx < raw.Length) result[destIdx] = raw[rawIdx++];
+                }
+            }
+            for (int b = shortBlocks; b < blocks; b++) {
+                int destIdx = shortBlocks * shortBlockData + (b - shortBlocks) * (shortBlockData + 1) + shortBlockData;
+                if (rawIdx < raw.Length) result[destIdx] = raw[rawIdx++];
+            }
+            return result;
+        }
+        private static string ParseBitStream(byte[] data, int version) {
+            int bitPos = 0;
+            int totalBits = data.Length * 8;
+            Func<int, int> readBits = (count) => {
+                if (bitPos + count > totalBits) return -1;
+                int val = 0;
+                for (int i = 0; i < count; i++) {
+                    int byteIdx = bitPos >> 3;
+                    int bit = (data[byteIdx] >> (7 - (bitPos & 7))) & 1;
+                    val = (val << 1) | bit;
+                    bitPos++;
+                }
+                return val;
+            };
+
+            var sb = new StringBuilder();
+            while (bitPos + 4 <= totalBits) {
+                int mode = readBits(4);
+                if (mode == 0) break;
+                if (mode == 7) {
+                    int first = readBits(8);
+                    if (first < 0) return null;
+                    if ((first & 0x80) == 0) { }
+                    else if ((first & 0xC0) == 0x80) { if (readBits(8) < 0) return null; }
+                    else { if (readBits(16) < 0) return null; }
+                }
+                else if (mode == 4) {
+                    int lenBits = version <= 9 ? 8 : 16;
+                    int len = readBits(lenBits);
+                    if (len <= 0 || bitPos + len * 8 > totalBits) return null;
+                    byte[] bytes = new byte[len];
+                    for (int i = 0; i < len; i++) {
+                        int b = readBits(8);
+                        if (b < 0) return null;
+                        bytes[i] = (byte)b;
+                    }
+                    sb.Append(Encoding.UTF8.GetString(bytes));
+                    string current = sb.ToString();
+                    if (current.StartsWith("otpauth://", StringComparison.OrdinalIgnoreCase)) return current;
+                }
+                else if (mode == 2) {
+                    const string alpha = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+                    int lenBits = version <= 9 ? 9 : 11;
+                    int len = readBits(lenBits);
+                    if (len <= 0) return null;
+                    while (len >= 2) {
+                        int pair = readBits(11);
+                        if (pair < 0 || pair >= 45 * 45) return null;
+                        sb.Append(alpha[pair / 45]); sb.Append(alpha[pair % 45]);
+                        len -= 2;
+                    }
+                    if (len == 1) {
+                        int single = readBits(6);
+                        if (single < 0 || single >= 45) return null;
+                        sb.Append(alpha[single]);
+                    }
+                }
+                else if (mode == 1) {
+                    int lenBits = version <= 9 ? 10 : 12;
+                    int len = readBits(lenBits);
+                    if (len <= 0) return null;
+                    while (len >= 3) {
+                        int v = readBits(10);
+                        if (v < 0 || v >= 1000) return null;
+                        sb.Append(v.ToString("D3"));
+                        len -= 3;
+                    }
+                    if (len == 2) {
+                        int v = readBits(7);
+                        if (v < 0 || v >= 100) return null;
+                        sb.Append(v.ToString("D2"));
+                    }
+                    else if (len == 1) {
+                        int v = readBits(4);
+                        if (v < 0 || v >= 10) return null;
+                        sb.Append(v.ToString("D1"));
+                    }
+                }
+                else { return null; }
+            }
+            return sb.Length > 0 ? sb.ToString() : null;
+        }
+
+        private static float Distance(PointF a, PointF b) {
+            float dx = a.X - b.X, dy = a.Y - b.Y;
+            return (float)Math.Sqrt(dx * dx + dy * dy);
+        }
+
+        private static int PopCount(int v) {
+            int c = 0;
+            while (v != 0) { c += v & 1; v >>= 1; }
+            return c;
+        }
+
+        private static PointF RefineFinderCenter(bool[,] dark, int w, int h, PointF approx) {
+            int cx = Math.Max(0, Math.Min(w - 1, (int)Math.Round(approx.X)));
+            int cy = Math.Max(0, Math.Min(h - 1, (int)Math.Round(approx.Y)));
+            if (!dark[cx, cy]) return approx;
+
+            int left = cx, right = cx, top = cy, bottom = cy;
+            while (left > 0 && dark[left - 1, cy]) left--;
+            while (right < w - 1 && dark[right + 1, cy]) right++;
+            while (top > 0 && dark[cx, top - 1]) top--;
+            while (bottom < h - 1 && dark[cx, bottom + 1]) bottom++;
+            return new PointF((left + right) / 2f, (top + bottom) / 2f);
+        }
+    }
+    public sealed class ScreenCaptureOverlay : Form {
+        private readonly Bitmap m_screenBmp;
+        private Point m_start;
+        private Rectangle m_selection;
+        private bool m_dragging;
+
+        private ScreenCaptureOverlay(Bitmap screenBmp, Rectangle virtualBounds) {
+            m_screenBmp = screenBmp;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = virtualBounds;
+            TopMost = true;
+            DoubleBuffered = true;
+            Cursor = Cursors.Cross;
+            KeyPreview = true;
+        }
+
+        [DllImport("gdi32.dll")]
+        private static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+
+        public static Bitmap CaptureRegion() {
+            Rectangle logicalBounds = SystemInformation.VirtualScreen;
+            float scaleX = 1f, scaleY = 1f;
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) {
+                IntPtr hdc = g.GetHdc();
+                int physW = GetDeviceCaps(hdc, 118);
+                int logW = GetDeviceCaps(hdc, 8);
+                int physH = GetDeviceCaps(hdc, 117);
+                int logH = GetDeviceCaps(hdc, 10);
+                g.ReleaseHdc(hdc);
+                if (logW > 0 && physW > 0) scaleX = (float)physW / logW;
+                if (logH > 0 && physH > 0) scaleY = (float)physH / logH;
+            }
+
+            int fullW = (int)Math.Round(logicalBounds.Width * scaleX);
+            int fullH = (int)Math.Round(logicalBounds.Height * scaleY);
+            int fullX = (int)Math.Round(logicalBounds.X * scaleX);
+            int fullY = (int)Math.Round(logicalBounds.Y * scaleY);
+
+            Bitmap fullScreen = new Bitmap(fullW, fullH);
+            using (Graphics g = Graphics.FromImage(fullScreen)) {
+                g.CopyFromScreen(fullX, fullY, 0, 0, new Size(fullW, fullH));
+            }
+
+            using (var overlay = new ScreenCaptureOverlay(fullScreen, logicalBounds)) {
+                if (overlay.ShowDialog() == DialogResult.OK) {
+                    Rectangle sel = overlay.m_selection;
+                    if (sel.Width > 5 && sel.Height > 5) {
+                        Rectangle physSel = new Rectangle(
+                            (int)Math.Round(sel.X * scaleX),
+                            (int)Math.Round(sel.Y * scaleY),
+                            (int)Math.Round(sel.Width * scaleX),
+                            (int)Math.Round(sel.Height * scaleY));
+
+                        Bitmap cropped = new Bitmap(physSel.Width, physSel.Height);
+                        using (Graphics g = Graphics.FromImage(cropped)) {
+                            g.DrawImage(fullScreen,
+                                new Rectangle(0, 0, cropped.Width, cropped.Height),
+                                physSel, GraphicsUnit.Pixel);
+                        }
+                        fullScreen.Dispose();
+                        return cropped;
+                    }
+                }
+            }
+
+            fullScreen.Dispose();
+            return null;
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e) {
+            if (e.KeyCode == Keys.Escape) { DialogResult = DialogResult.Cancel; Close(); }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e) {
+            if (e.Button == MouseButtons.Left) {
+                m_dragging = true;
+                m_start = e.Location;
+                m_selection = new Rectangle(e.Location, Size.Empty);
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e) {
+            if (m_dragging) {
+                int x = Math.Min(m_start.X, e.X);
+                int y = Math.Min(m_start.Y, e.Y);
+                int w = Math.Abs(m_start.X - e.X);
+                int h = Math.Abs(m_start.Y - e.Y);
+                m_selection = new Rectangle(x, y, w, h);
+                Invalidate();
+            }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e) {
+            if (m_dragging) { m_dragging = false; DialogResult = DialogResult.OK; Close(); }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e) {
+            e.Graphics.DrawImage(m_screenBmp, ClientRectangle);
+            using (Brush dim = new SolidBrush(Color.FromArgb(110, 0, 0, 0))) {
+                e.Graphics.FillRectangle(dim, ClientRectangle);
+            }
+            if (m_selection.Width > 0 && m_selection.Height > 0) {
+                float sx = (float)m_screenBmp.Width / ClientSize.Width;
+                float sy = (float)m_screenBmp.Height / ClientSize.Height;
+                Rectangle srcRect = new Rectangle(
+                    (int)Math.Round(m_selection.X * sx),
+                    (int)Math.Round(m_selection.Y * sy),
+                    (int)Math.Round(m_selection.Width * sx),
+                    (int)Math.Round(m_selection.Height * sy));
+
+                e.Graphics.DrawImage(m_screenBmp, m_selection, srcRect, GraphicsUnit.Pixel);
+                using (Pen border = new Pen(Color.LimeGreen, 2)) {
+                    e.Graphics.DrawRectangle(border, m_selection);
+                }
+            }
+        }
+    }
+}
+'@
+}
+
+function Show-TotpQrDialog {
+    param([string]$Title, [string]$Account, [string]$RawSecret)
+    if ([string]::IsNullOrWhiteSpace($RawSecret)) { return }
+
+    $uri = if ($RawSecret.Trim() -match '^otpauth://') {
+        $RawSecret.Trim()
+    }
+    else {
+        $cleanSec = ($RawSecret.ToUpper() -replace '[^A-Z2-7]', '')
+        $lbl = [Uri]::EscapeDataString($(if ($Account) { $Account } else { $Title }))
+        $iss = [Uri]::EscapeDataString($(if ($Title) { $Title } else { "MiniPass" }))
+        "otpauth://totp/${iss}:${lbl}?secret=${cleanSec}&issuer=${iss}"
+    }
+
+    try { $qrBmp = [MiniPass.QrEncoder]::Render($uri, 6) }
+    catch {
+        [System.Windows.Forms.MessageBox]::Show("Unable to render QR code: $($PSItem.Exception.Message)", "2FA QR Error", "OK", "Warning") | Out-Null
+        return
+    }
+
+    $t = Get-Theme
+    $qf = New-Object System.Windows.Forms.Form
+    $qf.Text = "2FA Setup QR Code - $Title"
+    $qf.Size = New-Object System.Drawing.Size(340, 395)
+    $qf.StartPosition = "CenterParent"
+    $qf.FormBorderStyle = "FixedDialog"
+    $qf.MaximizeBox = $false; $qf.MinimizeBox = $false
+    $qf.BackColor = $t.Bg; $qf.ForeColor = $t.Text; $qf.Font = $uiFont
+
+    $pic = New-Object System.Windows.Forms.PictureBox
+    $pic.Location = "35,20"; $pic.Size = "254,254"
+    $pic.SizeMode = "Zoom"; $pic.Image = $qrBmp
+    $qf.Controls.Add($pic)
+
+    $lblHint = New-Object System.Windows.Forms.Label
+    $lblHint.Text = "Scan with Google / Microsoft Authenticator`n(Generated 100% offline in memory)"
+    $lblHint.Location = "16,282"; $lblHint.Size = "292,34"
+    $lblHint.TextAlign = "MiddleCenter"; $lblHint.Font = $uiSmallFont; $lblHint.ForeColor = $t.Muted
+    $qf.Controls.Add($lblHint)
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = "Close"; $btnClose.Location = "120,322"; $btnClose.Size = "84,30"; $btnClose.DialogResult = "Cancel"
+    Style-DialogButton -Btn $btnClose -Role "Primary"
+    $qf.Controls.Add($btnClose); $qf.CancelButton = $btnClose
+
+    [void]$qf.ShowDialog()
+    $qrBmp.Dispose()
+    $qf.Dispose()
+}
+
 $showTotpPopupAction = {
     if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
     if ($grid.SelectedRows.Count -eq 0) { return }
@@ -5217,10 +6506,7 @@ $copyUrlAction = {
         }
         else {
             [System.Windows.Forms.Clipboard]::SetText($urlVal)
-            $statusLabel.Text = "Copied URL for '$title' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied URL for '$title'"
         }
         $urlVal = $null
         return
@@ -5236,10 +6522,7 @@ $copyUrlAction = {
         }
         else {
             [System.Windows.Forms.Clipboard]::SetText($urlVal)
-            $statusLabel.Text = "Copied URL for '$title' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied URL for '$title'"
         }
         $urlVal = $null
     }
@@ -5639,38 +6922,65 @@ $migrateS3dbToVaultAction = {
         if ($script:sqliteLoaded) { [System.Data.SQLite.SQLiteConnection]::ClearAllPools() }
     }
 }
-$grid.Add_CellMouseDown({
-        param($sender, $e)
-        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right -and $e.RowIndex -ge 0) {
-            $grid.ClearSelection()
-            $grid.Rows.Item($e.RowIndex).Selected = $true
-            $grid.CurrentCell = $grid.Rows.Item($e.RowIndex).Cells.Item(0)
-        }
-    })
 $gridMenu.Add_Opening({
         param($sender, $e)
-        if ($grid.SelectedRows.Count -eq 0) {
-            $e.Cancel = $true
+        $inTrash = ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3)
+        $selCount = $grid.SelectedRows.Count
+
+        foreach ($item in $gridMenu.Items) {
+            $item.Visible = $false
+        }
+
+        if ($selCount -eq 0) {
+            if ($inTrash) {
+                $e.Cancel = $true
+                return
+            }
+            $miGridAdd.Visible = $true
+            $gridMenu.PerformLayout()
             return
         }
-        $inTrash = ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3)
 
-        $miGridView.Visible = -not $inTrash
-        $miGridEdit.Visible = -not $inTrash
-        $miGridPin.Visible = -not $inTrash
-        $miGridDup.Visible = -not $inTrash
-        $miGridSep1.Visible = -not $inTrash
-        $miGridCopyUser.Visible = -not $inTrash
-        $miGridCopyPass.Visible = -not $inTrash
-        $miGridCopyTotp.Visible = -not $inTrash
-        $miGridShowTotp.Visible = -not $inTrash
-        $miGridCopyUrl.Visible = -not $inTrash
-        $miGridOpenUrl.Visible = -not $inTrash
-        $miGridSep2.Visible = -not $inTrash
+        if ($selCount -gt 1) {
+            $miGridAdd.Visible         = (-not $inTrash)
+            $miGridBulkStar.Visible    = (-not $inTrash)
+            $miGridBulkUnstar.Visible  = (-not $inTrash)
+            $miGridBulkRestore.Visible = $inTrash
+            $miGridBulkRestore.Text    = "Bulk Restore ($selCount Selected)"
+            $miGridBulkMove.Visible    = $true
+            $miGridBulkDel.Visible     = $true
+            $miGridBulkDel.Text        = if ($inTrash) { "Delete Permanently ($selCount Selected)" } else { "Move to Recycle Bin ($selCount Selected)" }
+            $gridMenu.PerformLayout()
+            return
+        }
 
-        $miGridRestore.Visible = $inTrash
-        $miGridDelete.Text = if ($inTrash) { "Delete Permanently" } else { "Move to Recycle Bin" }
+        if ($inTrash) {
+            $miGridRestore.Visible = $true
+            $miGridSep2.Visible    = $true
+            $miGridDelete.Visible  = $true
+            $miGridDelete.Text     = "Delete Permanently"
+            $gridMenu.PerformLayout()
+            return
+        }
+
+        $miGridAdd.Visible      = $true
+        $miGridView.Visible     = $true
+        $miGridEdit.Visible     = $true
+        $miGridPin.Visible      = $true
+        $miGridDup.Visible      = $true
+        $miGridSep1.Visible     = $true
+        $miGridCopyUser.Visible = $true
+        $miGridCopyPass.Visible = $true
+        $miGridCopyTotp.Visible = $true
+        $miGridShowTotp.Visible = $true
+        $miGridCopyUrl.Visible  = $true
+        $miGridOpenUrl.Visible  = $true
+        $miGridSep2.Visible     = $true
+        $miGridDelete.Visible   = $true
+        $miGridDelete.Text      = "Move to Recycle Bin"
+        $gridMenu.PerformLayout()
     })
+
 
 $miGridEdit.Add_Click($editSelectedEntryAction)
 $miGridDup.Add_Click($duplicateEntryAction)
@@ -6001,22 +7311,25 @@ function Show-UserGuideDialog {
     $shortcuts = @(
         @("Ctrl + N", "Create a new password entry"),
         @("Ctrl + Shift + N", "Create a brand-new encrypted vault (.vault or .s3db)"),
-        @("Space / F3", "Open Quick View (read-only preview with live 2FA, extra fields & attachments)"),
+        @("Space / F3", "Open Quick View (read-only preview with live 2FA, QR code, extra fields & attachments)"),
         @("Ctrl + E", "Edit the selected entry"),
         @("Ctrl + D", "Duplicate the selected entry (clones extra fields, attachments & favorite state)"),
         @("Ctrl + P", "Add or remove entry from ★ Favorite (or click the ★ column)"),
-        @("Ctrl + C", "Copy Password to clipboard (auto-clears)"),
-        @("Ctrl + B", "Copy Username to clipboard (auto-clears)"),
+        @("Ctrl + A", "Select all visible entries in the grid for bulk actions"),
+        @("Ctrl + C", "Copy Password to clipboard (with live 1s countdown)"),
+        @("Ctrl + B", "Copy Username to clipboard (with live 1s countdown)"),
         @("Ctrl + T", "Copy current 2FA code to clipboard (or click 2FA code at bottom)"),
         @("Ctrl + Shift + T", "Open always-on-top Live 2FA Authenticator pop-up"),
         @("Ctrl + U", "Copy URL to clipboard"),
         @("Ctrl + Shift + U", "Open URL in your default web browser"),
         @("Ctrl + G", "Open Bulk Password Generator (1 - 100 passwords)"),
         @("Alt + Up / Down", "Move selected group up or down within its parent folder"),
-        @("Delete", "Move selected entry to 🗑 Recycle Bin (or delete permanently in Trash)"),
+        @("Delete", "Move selected entry (or all selected entries) to 🗑 Recycle Bin, or delete permanently in Trash"),
         @("Ctrl + O", "Switch or open another .vault or .s3db vault"),
         @("Ctrl + L", "Lock the vault immediately"),
         @("Ctrl + M", "Minimize to System Tray & Lock immediately"),
+		@("Ctrl + F", "Focus the search box and highlight existing text"),
+        @("Esc (in Search)", "Clear the search filter and return focus to the entry grid"),
         @("F1", "Open this User Guide")
     )
     foreach ($sc in $shortcuts) {
@@ -6044,12 +7357,20 @@ DUAL VAULT FORMATS (.vault & .s3db)
 GROUPS, FAVORITES & SMART FILTERS
 • ★ Favorite: Click the ★ column or press Ctrl+P to star entries. Favorite entries float to the top of every view and appear together under '★ Favorite'.
 • Smart Filters: Expand '🔍 Smart Filters' in the sidebar to audit '🔐 2FA Enabled', '⚠ Weak / Reused', '⏳ Old Passwords', and '📂 Unassigned' entries.
-• Entry Drag & Drop: Drag any entry onto a folder to move it, onto '★ Favorite' to star it, or onto '🗑 Recycle Bin' to soft-delete it.
 • Custom Group Order: Drag any group onto a sibling to reorder it, hold Ctrl + Drag to nest it inside the target group, or press Alt + Up / Down (also available in right-click menu).
 
-RECYCLE BIN & AUTO-PURGE
-• Deleted entries move to '🗑 Recycle Bin' with their Favorite star preserved. Right-click any trashed entry to 'Restore Entry' or 'Delete Permanently', or right-click '🗑 Recycle Bin' to 'Empty Recycle Bin'.
-• Entries older than TrashRetentionDays (default 30 days) are purged automatically on unlock.
+MULTI-SELECT, BULK ACTIONS & CUSTOM COLUMNS
+• Multi-Select & Drag-and-Drop: Use Ctrl+Click, Shift+Click, or Ctrl+A to select multiple entries, then drag the selection onto any folder, '★ Favorite', '📂 Unassigned', or '🗑 Recycle Bin' (with a live item count shown in the status bar).
+• Bulk Context Menu: Right-click multiple selected rows to bulk-favorite, bulk-unfavorite, bulk-move, bulk-restore from Trash, or bulk-delete.
+• Custom Columns: Use View -> Columns to toggle optional grid columns on or off (saved automatically in keepass.config.json) or click 'Reset to Default'.
+
+OFFLINE 2FA QR GENERATOR & LIVE COUNTDOWN
+• Click the 'QR' button inside Quick View or Edit Entry to generate a scannable otpauth:// QR code 100% offline in memory.
+• Copying any credential displays a live 1-second auto-clear countdown in the status bar.
+
+RECYCLE BIN, TUNEUP & AUTO-PURGE
+• Deleted entries move to '🗑 Recycle Bin' with their Favorite star preserved. Entries older than TrashRetentionDays (default 30 days) are purged automatically on unlock.
+• Run Tools -> Compact & Purge Vault (Tuneup) to purge expired trash, repair orphaned links or circular group loops, auto-restore a missing certificate file, compact the vault, and export a health report.
 "@
     $tabFeatures.Controls.Add($txtFeatures)
 
@@ -6329,10 +7650,7 @@ function Show-PasswordGeneratorDialog {
         $selItem = $lvGen.SelectedItems.Item(0)
         $pw = $selItem.SubItems.Item(1).Text
         [System.Windows.Forms.Clipboard]::SetText($pw)
-        $statusLabel.Text = "Copied generated password #$($selItem.Text) (clears in ${ClipboardSecs}s)..."
-        $clipTimer.Stop()
-        $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-        $clipTimer.Start()
+        Start-ClipboardCountdown -MessagePrefix "Copied generated password #$($selItem.Text)"
     }
     $saveAsEntryAction = {
         if ($lvGen.SelectedItems.Count -eq 0) {
@@ -6357,10 +7675,7 @@ function Show-PasswordGeneratorDialog {
             if ($lvGen.Items.Count -eq 0) { return }
             $allPw = @($lvGen.Items | ForEach-Object { $PSItem.SubItems.Item(1).Text }) -join "`r`n"
             [System.Windows.Forms.Clipboard]::SetText($allPw)
-            $statusLabel.Text = "Copied all $($lvGen.Items.Count) generated passwords (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied all $($lvGen.Items.Count) generated passwords"
         })
     $btnSaveAsEntry = New-Object System.Windows.Forms.Button
     $btnSaveAsEntry.Text = "Save as New Entry"
@@ -6573,7 +7888,6 @@ $openSettingsAction = {
         Save-AppConfig
         Apply-AppTheme
         $miViewExpired.Text = "Filter: Old Passwords (>${PasswordExpiryDays}d)"
-        $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
         $script:lastActivity = [DateTime]::UtcNow
         if ($IdleLockMinutes -gt 0) { $idleTimer.Start() } else { $idleTimer.Stop() }
         $purgedCount = Invoke-AutoPurgeTrash
@@ -7320,18 +8634,412 @@ WHERE id = @id;
 $tuneupVaultAction = {
     $fileInfo = Get-Item $VaultPath
     $beforeKB = [math]::Round($fileInfo.Length / 1KB, 2)
+    $issues = New-Object System.Collections.Generic.List[string]
+    $repairedOrphans = 0
+    $repairedLoops = 0
+    $trimmedHistory = 0
+
+    $purgedTrash = Invoke-AutoPurgeTrash
+
+    $certRestored = $false
+    if ([string]::IsNullOrWhiteSpace($CertPath) -or -not (Test-Path -LiteralPath $CertPath)) {
+        if ($null -ne $script:vaultCert -and -not [string]::IsNullOrWhiteSpace($CertPath)) {
+            $certPass = Show-TextPromptDialog -Title "Restore Missing Certificate" `
+                -LabelText "Certificate file is missing. Enter Master Password to restore it:" `
+                -IsPassword $true
+
+            if (-not [string]::IsNullOrWhiteSpace($certPass)) {
+                $isValidPass = $false
+                if ($script:vaultMode -eq "File") {
+                    [byte[]]$testKey = Get-DerivedKey -Password $certPass -Salt $script:vaultSalt
+                    $diff = 0
+                    for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($script:aesKey[$i] -bxor $testKey[$i]) }
+                    [Array]::Clear($testKey, 0, $testKey.Length)
+                    $isValidPass = ($diff -eq 0)
+                }
+                else {
+                    $mCmd = $script:conn.CreateCommand()
+                    $mCmd.CommandText = "SELECT salt, verifier, ver_iv FROM meta WHERE id = 1;"
+                    $mr = $mCmd.ExecuteReader()
+                    if ($mr.Read()) {
+                        [byte[]]$testKey = Get-DerivedKey -Password $certPass -Salt ([byte[]]$mr["salt"])
+                        try {
+                            $isValidPass = ((Unprotect-Secret -Cipher ([byte[]]$mr["verifier"]) -IV ([byte[]]$mr["ver_iv"]) -Key $testKey) -eq "VAULT_OK")
+                        }
+                        catch { }
+                        [Array]::Clear($testKey, 0, $testKey.Length)
+                    }
+                    $mr.Close()
+                }
+
+                if ($isValidPass) {
+                    Ensure-VaultDirectories
+                    Save-EncryptedBase64PfxFile -Cert $script:vaultCert -Password $certPass -AesKey $script:aesKey -OutFile $CertPath
+                    $certRestored = $true
+                }
+                else {
+                    $issues.Add("Certificate missing at '$CertPath' (auto-restore skipped: incorrect Master Password).")
+                }
+                $certPass = $null
+            }
+            else {
+                $issues.Add("Certificate missing at '$CertPath' (auto-restore cancelled by user).")
+            }
+        }
+        else {
+            $issues.Add("Encrypted certificate file missing at: $CertPath")
+        }
+    }
+
+    $passCounts = @{}
+    $weakCount = 0
+    $oldCount = 0
+    $nowUtc = [DateTime]::UtcNow
+
     if ($script:vaultMode -eq "File") {
+        [byte[]]$fb = [System.IO.File]::ReadAllBytes($VaultPath)
+        if ($fb.Length -ge 80) {
+            $s = New-Object byte[] 16; $iv = New-Object byte[] 16; $tag = New-Object byte[] 32
+            $cLen = $fb.Length - 64; $c = New-Object byte[] $cLen
+            [Buffer]::BlockCopy($fb, 0, $s, 0, 16)
+            [Buffer]::BlockCopy($fb, 16, $iv, 0, 16)
+            [Buffer]::BlockCopy($fb, 32, $tag, 0, 32)
+            [Buffer]::BlockCopy($fb, 64, $c, 0, $cLen)
+
+            $auth = New-Object byte[] (32 + $cLen)
+            [Buffer]::BlockCopy($s, 0, $auth, 0, 16)
+            [Buffer]::BlockCopy($iv, 0, $auth, 16, 16)
+            [Buffer]::BlockCopy($c, 0, $auth, 32, $cLen)
+
+            $hmac = New-Object System.Security.Cryptography.HMACSHA256 -ArgumentList (, $script:aesKey)
+            [byte[]]$calcTag = $hmac.ComputeHash($auth)
+            $hmac.Dispose()
+
+            $diff = 0
+            for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($tag[$i] -bxor $calcTag[$i]) }
+            if ($diff -ne 0) { $issues.Add("Disk HMAC-SHA256 mismatch detected prior to rewrite.") }
+        }
+        $grpById = @{}
+        foreach ($g in $script:vaultStore.groups) {
+            $grpById[[int]$g.id] = $g
+            try {
+                $null = Unprotect-FieldBox -Box $g.name -Key $script:aesKey
+            }
+            catch {
+                $issues.Add("Group #$($g.id) failed decryption check.")
+            }
+        }
+
+        foreach ($g in $script:vaultStore.groups) {
+            $gid = [int]$g.id
+            if ($null -ne $g.parent_id -and -not $grpById.ContainsKey([int]$g.parent_id)) {
+                $g.parent_id = $null
+                $repairedOrphans++
+                continue
+            }
+
+            $visited = New-Object System.Collections.Generic.HashSet[int]
+            [void]$visited.Add($gid)
+            $curr = $g
+            while ($null -ne $curr.parent_id) {
+                $pidInt = [int]$curr.parent_id
+                if (-not $grpById.ContainsKey($pidInt)) {
+                    $curr.parent_id = $null
+                    $repairedOrphans++
+                    break
+                }
+                if (-not $visited.Add($pidInt)) {
+                    $curr.parent_id = $null
+                    $repairedLoops++
+                    break
+                }
+                $curr = $grpById[$pidInt]
+            }
+        }
+
+        foreach ($e in $script:vaultStore.entries) {
+            if ($null -ne $e.group_id -and -not $grpById.ContainsKey([int]$e.group_id)) {
+                $e.group_id = $null
+                $repairedOrphans++
+            }
+            $histArr = @($e.history)
+            if ($MaxHistoryPerEntry -ge 0 -and $histArr.Count -gt $MaxHistoryPerEntry) {
+                $trimmedHistory += ($histArr.Count - $MaxHistoryPerEntry)
+                $e.history = if ($MaxHistoryPerEntry -eq 0) { @() } else { @($histArr | Select-Object -Last $MaxHistoryPerEntry) }
+            }
+            try {
+                $null = Unprotect-FieldBox -Box $e.title -Key $script:aesKey
+                $plainPass = Unprotect-FieldBox -Box $e.password -Key $script:aesKey
+                $isDeleted = -not [string]::IsNullOrWhiteSpace([string]$e.deleted_at)
+
+                if (-not $isDeleted) {
+                    if (-not [string]::IsNullOrEmpty($plainPass)) {
+                        if ($passCounts.ContainsKey($plainPass)) { $passCounts[$plainPass]++ } else { $passCounts[$plainPass] = 1 }
+                    }
+                    if ((Get-PasswordStrength -Password $plainPass).Entropy -lt 55) { $weakCount++ }
+
+                    $parsedDate = [DateTime]::MinValue
+                    if ($PasswordExpiryDays -gt 0 -and [DateTime]::TryParse([string]$e.updated_at, [ref]$parsedDate)) {
+                        if ([Math]::Floor(($nowUtc - $parsedDate.ToUniversalTime()).TotalDays) -ge $PasswordExpiryDays) { $oldCount++ }
+                    }
+                }
+                $plainPass = $null
+            }
+            catch {
+                $issues.Add("Entry #$($e.id) failed decryption check.")
+            }
+        }
+
         Save-EncryptedVaultFile
     }
     else {
+        $icCmd = $script:conn.CreateCommand()
+        $icCmd.CommandText = "PRAGMA integrity_check;"
+        $icRes = [string]$icCmd.ExecuteScalar()
+        if ($icRes -ne "ok") { $issues.Add("PRAGMA integrity_check: $icRes") }
+        $fixOrphGrp = $script:conn.CreateCommand()
+        $fixOrphGrp.CommandText = "UPDATE groups SET parent_id = NULL WHERE parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM groups);"
+        $repairedOrphans += [int]$fixOrphGrp.ExecuteNonQuery()
+
+        $gRead = $script:conn.CreateCommand()
+        $gRead.CommandText = "SELECT id, parent_id, name, name_iv FROM groups;"
+        $gr = $gRead.ExecuteReader()
+        $parentMap = @{}
+        while ($gr.Read()) {
+            $gid = [int]$gr["id"]
+            $parentMap[$gid] = if ($gr["parent_id"] -is [DBNull]) { $null } else { [int]$gr["parent_id"] }
+            try {
+                $null = Unprotect-Secret -Cipher ([byte[]]$gr["name"]) -IV ([byte[]]$gr["name_iv"]) -Key $script:aesKey
+            }
+            catch {
+                $issues.Add("Group #$gid failed decryption check.")
+            }
+        }
+        $gr.Close()
+        $brokenGroupIds = New-Object System.Collections.Generic.HashSet[int]
+        foreach ($gid in @($parentMap.Keys)) {
+            $visited = New-Object System.Collections.Generic.HashSet[int]
+            [void]$visited.Add($gid)
+            $currId = $gid
+            while ($null -ne $parentMap[$currId]) {
+                $pidInt = [int]$parentMap[$currId]
+                if (-not $parentMap.ContainsKey($pidInt)) {
+                    [void]$brokenGroupIds.Add($currId)
+                    $parentMap[$currId] = $null
+                    break
+                }
+                if (-not $visited.Add($pidInt)) {
+                    [void]$brokenGroupIds.Add($currId)
+                    $parentMap[$currId] = $null
+                    $repairedLoops++
+                    break
+                }
+                $currId = $pidInt
+            }
+        }
+
+        foreach ($bgId in $brokenGroupIds) {
+            $brkCmd = $script:conn.CreateCommand()
+            $brkCmd.CommandText = "UPDATE groups SET parent_id = NULL WHERE id = @id;"
+            $brkCmd.Parameters.AddWithValue("@id", $bgId) | Out-Null
+            $brkCmd.ExecuteNonQuery() | Out-Null
+        }
+        $fixGrp = $script:conn.CreateCommand()
+        $fixGrp.CommandText = "UPDATE entries SET group_id = NULL WHERE group_id IS NOT NULL AND group_id NOT IN (SELECT id FROM groups);"
+        $repairedOrphans += [int]$fixGrp.ExecuteNonQuery()
+
+        foreach ($tbl in @("password_history", "entry_fields", "entry_attachments")) {
+            $delOrph = $script:conn.CreateCommand()
+            $delOrph.CommandText = "DELETE FROM $tbl WHERE entry_id NOT IN (SELECT id FROM entries);"
+            $repairedOrphans += [int]$delOrph.ExecuteNonQuery()
+        }
+        if ($MaxHistoryPerEntry -ge 0) {
+            $trimCmd = $script:conn.CreateCommand()
+            if ($MaxHistoryPerEntry -eq 0) {
+                $trimCmd.CommandText = "DELETE FROM password_history;"
+            }
+            else {
+                $trimCmd.CommandText = @"
+DELETE FROM password_history
+WHERE id NOT IN (
+    SELECT h1.id FROM password_history h1
+    WHERE (SELECT COUNT(*) FROM password_history h2 WHERE h2.entry_id = h1.entry_id AND h2.id >= h1.id) <= $MaxHistoryPerEntry
+);
+"@
+            }
+            $trimmedHistory += [int]$trimCmd.ExecuteNonQuery()
+        }
+        $chkCmd = $script:conn.CreateCommand()
+        $chkCmd.CommandText = "SELECT id, title, title_iv, encrypted_password, iv, updated_at, deleted_at FROM entries;"
+        $r = $chkCmd.ExecuteReader()
+        while ($r.Read()) {
+            try {
+                $null = Unprotect-Secret -Cipher ([byte[]]$r["title"]) -IV ([byte[]]$r["title_iv"]) -Key $script:aesKey
+                $plainPass = Unprotect-Secret -Cipher ([byte[]]$r["encrypted_password"]) -IV ([byte[]]$r["iv"]) -Key $script:aesKey
+                $isDeleted = -not ($r["deleted_at"] -is [DBNull] -or [string]::IsNullOrWhiteSpace([string]$r["deleted_at"]))
+
+                if (-not $isDeleted) {
+                    if (-not [string]::IsNullOrEmpty($plainPass)) {
+                        if ($passCounts.ContainsKey($plainPass)) { $passCounts[$plainPass]++ } else { $passCounts[$plainPass] = 1 }
+                    }
+                    if ((Get-PasswordStrength -Password $plainPass).Entropy -lt 55) { $weakCount++ }
+
+                    $parsedDate = [DateTime]::MinValue
+                    if ($PasswordExpiryDays -gt 0 -and [DateTime]::TryParse([string]$r["updated_at"], [ref]$parsedDate)) {
+                        if ([Math]::Floor(($nowUtc - $parsedDate.ToUniversalTime()).TotalDays) -ge $PasswordExpiryDays) { $oldCount++ }
+                    }
+                }
+                $plainPass = $null
+            }
+            catch {
+                $issues.Add("Entry #$($r['id']) failed decryption check.")
+            }
+        }
+        $r.Close()
         $cmd = $script:conn.CreateCommand()
         $cmd.CommandText = "VACUUM;"
         $cmd.ExecuteNonQuery() | Out-Null
     }
+    $reusedCount = 0
+    foreach ($cnt in $passCounts.Values) {
+        if ($cnt -gt 1) { $reusedCount += $cnt }
+    }
+    $passCounts.Clear()
+
+    if ($repairedOrphans -gt 0 -or $repairedLoops -gt 0) {
+        Update-GroupTree -SelectGroupId $script:selectedGroupId
+    }
+    Update-Grid -Filter $txtSearch.Text
     $fileInfo.Refresh()
     $afterKB = [math]::Round($fileInfo.Length / 1KB, 2)
-    $statusLabel.Text = "Tuneup complete: $beforeKB KB -> $afterKB KB (deleted traces purged)."
+
+    $statusLabel.Text = "Tuneup complete: $beforeKB KB -> $afterKB KB | Purged: $purgedTrash | Orphans: $repairedOrphans | Loops: $repairedLoops | Issues: $($issues.Count)"
+    $reportHeader = if ($issues.Count -gt 0) {
+        "STATUS: WARNING - $($issues.Count) integrity issue(s) detected"
+    }
+    else {
+        "STATUS: HEALTHY - Vault passed all integrity & decryption checks"
+    }
+
+    $reportLines = New-Object System.Collections.Generic.List[string]
+    $reportLines.Add("MiniPass Vault Tuneup & Integrity Report")
+    $reportLines.Add("Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+    $reportLines.Add("Vault: $VaultPath ($($script:vaultMode))")
+    $reportLines.Add($reportHeader)
+    $reportLines.Add(("-" * 58))
+    $reportLines.Add("Compaction & Maintenance:")
+    $reportLines.Add("  • File Size: $beforeKB KB -> $afterKB KB")
+    $reportLines.Add("  • Expired Trash Purged: $purgedTrash")
+    $reportLines.Add("  • Orphaned Links Cleaned: $repairedOrphans")
+    $reportLines.Add("  • Circular Group Loops Broken: $repairedLoops")
+    $reportLines.Add("  • Excess History Trimmed: $trimmedHistory")
+    if ($certRestored) {
+        $reportLines.Add("  • Missing Certificate Restored: $CertPath")
+    }
+    $reportLines.Add("")
+    $reportLines.Add("Active Password Health:")
+    $reportLines.Add("  • Weak Passwords (< 55 bits): $weakCount")
+    $reportLines.Add("  • Reused Passwords: $reusedCount")
+    $reportLines.Add("  • Expired Passwords (>${PasswordExpiryDays}d): $oldCount")
+
+    if ($issues.Count -gt 0) {
+        $reportLines.Add("")
+        $reportLines.Add("Detected Integrity Issues:")
+        foreach ($iss in $issues) {
+            $reportLines.Add("  [!] $iss")
+        }
+    }
+
+    $fullReportText = $reportLines -join "`r`n"
+    $t = Get-Theme
+    $repForm = New-Object System.Windows.Forms.Form
+    $repForm.Text = "Vault Tuneup & Integrity Report"
+    $repForm.Size = New-Object System.Drawing.Size(580, 425)
+    $repForm.StartPosition = "CenterParent"
+    $repForm.FormBorderStyle = "FixedDialog"
+    $repForm.MaximizeBox = $false
+    $repForm.MinimizeBox = $false
+    $repForm.Font = $uiFont
+    $repForm.BackColor = $t.Bg
+    $repForm.ForeColor = $t.Text
+
+    $repHdr = New-Object System.Windows.Forms.Panel
+    $repHdr.Location = "0,0"; $repHdr.Size = "580,42"; $repHdr.BackColor = $t.HeaderBg
+    $repHdr.Add_Paint({
+            param($s, $e)
+            $pen = New-Object System.Drawing.Pen($t.Border, 1)
+            $e.Graphics.DrawLine($pen, 0, ($s.Height - 1), $s.Width, ($s.Height - 1))
+            $pen.Dispose()
+        })
+    $repForm.Controls.Add($repHdr)
+
+    $lblRepTitle = New-Object System.Windows.Forms.Label
+    $lblRepTitle.Text = if ($issues.Count -gt 0) { "Tuneup Complete — $($issues.Count) Integrity Issue(s) Found" } else { "Tuneup Complete — Vault Integrity Verified" }
+    $lblRepTitle.Font = $uiFontBold
+    $lblRepTitle.ForeColor = if ($issues.Count -gt 0) { [System.Drawing.Color]::FromArgb(248, 113, 113) } else { $t.AccentText }
+    $lblRepTitle.Location = "16,11"; $lblRepTitle.Size = "535,20"
+    $repHdr.Controls.Add($lblRepTitle)
+
+    $txtReport = New-Object System.Windows.Forms.TextBox
+    $txtReport.Location = "16,54"; $txtReport.Size = "532,270"
+    $txtReport.Multiline = $true; $txtReport.ReadOnly = $true; $txtReport.ScrollBars = "Vertical"
+    $txtReport.BorderStyle = "FixedSingle"; $txtReport.BackColor = $t.Surface; $txtReport.ForeColor = $t.Text
+    $txtReport.Font = New-Object System.Drawing.Font("Consolas", 9.5)
+    $txtReport.Text = $fullReportText
+    $txtReport.SelectionLength = 0
+
+    $btnCopyRep = New-Object System.Windows.Forms.Button
+    $btnCopyRep.Text = "Copy Report"
+    $btnCopyRep.Location = "16,336"; $btnCopyRep.Size = "102,32"
+    Style-DialogButton -Btn $btnCopyRep -Role $(if ($issues.Count -gt 0) { "Subtle" } else { "Default" })
+    $btnCopyRep.Add_Click({
+            [System.Windows.Forms.Clipboard]::SetText($fullReportText)
+            $btnCopyRep.Text = "Copied!"
+            $statusLabel.Text = "Copied tuneup report to clipboard."
+        })
+
+    $btnSaveRep = New-Object System.Windows.Forms.Button
+    $btnSaveRep.Text = "Save Report..."
+    $btnSaveRep.Location = "124,336"; $btnSaveRep.Size = "112,32"
+    Style-DialogButton -Btn $btnSaveRep -Role $(if ($issues.Count -gt 0) { "Primary" } else { "Default" })
+    $btnSaveRep.Add_Click({
+            $sfd = New-Object System.Windows.Forms.SaveFileDialog
+            $sfd.Title = "Save Vault Tuneup Report"
+            $sfd.Filter = "Text Report (*.txt)|*.txt|All Files (*.*)|*.*"
+            $sfd.FileName = "vault_tuneup_report_$(Get-Date -Format 'yyyyMMdd_HHmmss').txt"
+            if ($sfd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                Set-Content -Path $sfd.FileName -Value $fullReportText -Encoding UTF8
+                $statusLabel.Text = "Saved tuneup report to $($sfd.FileName)"
+            }
+        })
+
+    $btnViewWeak = New-Object System.Windows.Forms.Button
+    $btnViewWeak.Text = "View Weak / Reused"
+    $btnViewWeak.Location = "242,336"; $btnViewWeak.Size = "146,32"
+    $btnViewWeak.Visible = (($weakCount + $reusedCount) -gt 0)
+    Style-DialogButton -Btn $btnViewWeak -Role "Subtle"
+    $btnViewWeak.Add_Click({
+            $repForm.Close()
+            $txtSearch.Clear()
+            $script:showExpiredOnly = $false
+            $miViewExpired.Checked = $false
+            Update-GroupTree -SelectGroupId -5
+            Update-Grid -Filter ""
+            $statusLabel.Text = "Viewing Smart Filter: ⚠ Weak / Reused ($weakCount weak, $reusedCount reused)."
+        })
+
+    $btnCloseRep = New-Object System.Windows.Forms.Button
+    $btnCloseRep.Text = "Close"
+    $btnCloseRep.Location = "468,336"; $btnCloseRep.Size = "80,32"
+    $btnCloseRep.DialogResult = "Cancel"
+    Style-DialogButton -Btn $btnCloseRep -Role $(if ($issues.Count -gt 0) { "Default" } else { "Primary" })
+
+    $repForm.Controls.AddRange(@($txtReport, $btnCopyRep, $btnSaveRep, $btnViewWeak, $btnCloseRep))
+    $repForm.CancelButton = $btnCloseRep
+    [void]$repForm.ShowDialog()
+    $repForm.Dispose()
 }
+
 $importKeePassXmlAction = {
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
     $ofd.Title = "Import Passwords from KeePass XML (2.x)"
@@ -7365,16 +9073,12 @@ $importKeePassXmlAction = {
 
         $currentGroupId = $ParentGroupId
         $rawGrpName = [string]$GroupNode.Name
-
-        # Skip creating a wrapper folder for KeePass's top-level root container or Recycle Bin
         if (-not $IsRootContainer -and -not [string]::IsNullOrWhiteSpace($rawGrpName)) {
             if ($rawGrpName -eq "Recycle Bin" -or $rawGrpName -eq "Backup") { return }
 
             $cleanName = ($rawGrpName -replace '[^a-zA-Z0-9 _\-&\(\)]', ' ' -replace '\s+', ' ').Trim()
             if ([string]::IsNullOrWhiteSpace($cleanName)) { $cleanName = "Imported Group" }
             if ($cleanName.Length -gt 60) { $cleanName = $cleanName.Substring(0, 60).Trim() }
-
-            # Reuse existing group under same parent if present
             $existingId = $null
             foreach ($gid in $script:groupNameMap.Keys) {
                 $pMatch = (($null -eq $ParentGroupId -and $null -eq $script:groupParentMap[$gid]) -or
@@ -7419,7 +9123,6 @@ $importKeePassXmlAction = {
                 $script:xmlImportedGroups++
             }
         }
-        # Import all <Entry> nodes inside this <Group>
         foreach ($entryNode in $GroupNode.SelectNodes("Entry")) {
             $fields = @{}
             $extraList = New-Object System.Collections.Generic.List[PSCustomObject]
@@ -7514,8 +9217,6 @@ SELECT last_insert_rowid();
             }
             $script:xmlImportedEntries++
         }
-
-        # Recurse into child <Group> nodes
         foreach ($subGrp in $GroupNode.SelectNodes("Group")) {
             Import-KeePassXmlGroupNode -GroupNode $subGrp -ParentGroupId $currentGroupId -IsRootContainer $false
         }
@@ -7958,15 +9659,50 @@ $grid.Add_KeyDown({
             $e.Handled = $true
             Show-PasswordGeneratorDialog
         }
+        elseif ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::A) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            if ($grid.Rows.Count -gt 0) {
+                $grid.SelectAll()
+                $statusLabel.Text = "Selected all $($grid.Rows.Count) entries."
+            }
+        }
         elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Delete) {
             $e.SuppressKeyPress = $true
             $e.Handled = $true
-            & $deleteEntryAction
+            if ($grid.SelectedRows.Count -gt 1) {
+                & $bulkDeleteAction
+            }
+            else {
+                & $deleteEntryAction
+            }
+        }
+		elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape -and -not [string]::IsNullOrEmpty($txtSearch.Text)) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            $txtSearch.Clear()
+            $statusLabel.Text = "Search filter cleared."
         }
     })
 $mainForm.Add_KeyDown({
         param($sender, $e)
         $script:lastActivity = [DateTime]::UtcNow
+		if ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::F) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            $txtSearch.Focus()
+            $txtSearch.SelectAll()
+            $statusLabel.Text = "Search filter focused (press Esc to clear)."
+            return
+        }
+		if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape -and -not $txtSearch.Focused -and -not [string]::IsNullOrEmpty($txtSearch.Text)) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            $txtSearch.Clear()
+            if ($grid.Rows.Count -gt 0) { $grid.Focus() }
+            $statusLabel.Text = "Search filter cleared."
+            return
+        }
         if (-not $grid.Focused) {
             if ($e.Control -and $e.Shift -and $e.KeyCode -eq [System.Windows.Forms.Keys]::U) {
                 $e.SuppressKeyPress = $true
@@ -8055,7 +9791,11 @@ $mainForm.Add_KeyDown({
             }
         }
     })
-$txtSearch.Add_TextChanged({ $script:lastActivity = [DateTime]::UtcNow; Update-Grid -Filter $txtSearch.Text })
+$txtSearch.Add_TextChanged({
+        $script:lastActivity = [DateTime]::UtcNow
+        $btnClearSearch.Visible = (-not [string]::IsNullOrEmpty($txtSearch.Text))
+        Update-Grid -Filter $txtSearch.Text
+    })
 $grid.Add_DoubleClick({
         $script:lastActivity = [DateTime]::UtcNow
         if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
@@ -8067,6 +9807,27 @@ $grid.Add_DoubleClick({
             default { & $copyPasswordAction }
         }
     })
+$txtSearch.Add_KeyDown({
+        param($sender, $e)
+        $script:lastActivity = [DateTime]::UtcNow
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            if (-not [string]::IsNullOrEmpty($txtSearch.Text)) {
+                $txtSearch.Clear()
+                $statusLabel.Text = "Search filter cleared."
+            }
+            if ($grid.Rows.Count -gt 0) {
+                $grid.Focus()
+            }
+        }
+        elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Down -and $grid.Rows.Count -gt 0) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            $grid.Focus()
+        }
+    })
+
 $script:forceExit = $false
 $script:isTrayLocked = $false
 $script:trayBmp = New-Object System.Drawing.Bitmap(16, 16)
