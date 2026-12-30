@@ -231,6 +231,7 @@ $getConsoleMenuLabel = {
 }
 write-host "This will be automatically hidden after a few seconds."
 
+$script:AppVersion = "1.0.0"
 $script:InitialLoginShown = $false
 $script:mutexCreated = $false
 $script:instanceMutex = New-Object System.Threading.Mutex($true, "Local\MiniPassVault_SingleInstance_Mutex", [ref]$script:mutexCreated)
@@ -1419,7 +1420,7 @@ $newVaultAction = {
         if ($prevVcert) { $prevVcert.Dispose() }
         if ($prevKey) { [Array]::Clear($prevKey, 0, $prevKey.Length) }
         Save-AppConfig
-        $mainForm.Text = "MiniPass Vault - $VaultPath"
+        $mainForm.Text = "MiniPass Vault v$($script:AppVersion) - $VaultPath"
         $lblVaultBadge.Text = "$(Split-Path $VaultPath -Leaf)"
         Update-GroupTree -SelectGroupId $null
         Update-Grid -Filter $txtSearch.Text
@@ -7999,11 +8000,11 @@ function Show-AboutDialog {
     $abtForm.Controls.Add($abtHeader)
 
     $lblAbtTitle = New-Object System.Windows.Forms.Label
-    $lblAbtTitle.Text = "MiniPass Dual-Backend Vault"
+    $lblAbtTitle.Text = "MiniPass Dual-Backend Vault  v$($script:AppVersion)"
     $lblAbtTitle.Font = $uiTitleFont
     $lblAbtTitle.ForeColor = $t.Text
     $lblAbtTitle.Location = "54,15"
-    $lblAbtTitle.Size = "340,24"
+    $lblAbtTitle.Size = "355,24"
     $abtHeader.Controls.Add($lblAbtTitle)
 
     $lblAbtBody = New-Object System.Windows.Forms.Label
@@ -8012,12 +8013,13 @@ function Show-AboutDialog {
     $lblAbtBody.ForeColor = $t.Muted
     $lblAbtBody.Text = "A portable PowerShell password manager supporting both dual-encrypted binary file vaults (.vault) and SQLite vaults (.s3db) with per-field AES-256 encryption, PBKDF2-SHA256, built-in TOTP 2FA, and system tray locking."
     $abtForm.Controls.Add($lblAbtBody)
+
     $lblCopyright = New-Object System.Windows.Forms.Label
     $lblCopyright.Location = "20,156"
     $lblCopyright.Size = "380,22"
     $lblCopyright.Font = $uiFontBold
     $lblCopyright.ForeColor = $t.AccentText
-    $lblCopyright.Text = "Copyright (c) $((Get-Date).Year) Michael Lin"
+    $lblCopyright.Text = "Version $($script:AppVersion)  •  Copyright (c) $((Get-Date).Year) Michael Lin"
     $abtForm.Controls.Add($lblCopyright)
     $btnAbtGuide = New-Object System.Windows.Forms.Button
     $btnAbtGuide.Text = "Open User Guide"
@@ -9431,7 +9433,7 @@ WHERE id NOT IN (
     }
 
     $reportLines = New-Object System.Collections.Generic.List[string]
-    $reportLines.Add("MiniPass Vault Tuneup & Integrity Report")
+    $reportLines.Add("MiniPass Vault v$($script:AppVersion) — Tuneup & Integrity Report")
     $reportLines.Add("Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
     $reportLines.Add("Vault: $VaultPath ($($script:vaultMode))")
     $reportLines.Add($reportHeader)
