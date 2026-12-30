@@ -5994,6 +5994,7 @@ $copyUsernameAction = {
     finally { $r.Close() }
 }
 
+
 $copyTotpAction = {
     if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
     if ($grid.SelectedRows.Count -eq 0) { return }
