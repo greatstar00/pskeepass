@@ -2,8 +2,15 @@ param(
     [switch]$ShowWindow
 )
 
+if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+    throw "This script must be run in Single-Threaded Apartment (STA) mode. Restart with: powershell.exe -STA"
+}
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+#WHFB (windows hello for business
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Security.Credentials.UI.UserConsentVerifier, Windows.Security.Credentials.UI, ContentType = WindowsRuntime]
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 [System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::CatchException)
@@ -13,26 +20,214 @@ Add-Type -AssemblyName System.Drawing
         [System.Windows.Forms.MessageBox]::Show($e.Exception.Message, "Application Error", "OK", "Error") | Out-Null
     })
 
-if (-not $ShowWindow) {
+if (-not ('Console.Window' -as [type])) {
     Add-Type -Name Window -Namespace Console -MemberDefinition '
 [DllImport("kernel32.dll")]
 public static extern IntPtr GetConsoleWindow();
 [DllImport("user32.dll")]
+public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+[DllImport("user32.dll")]
 public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+[DllImport("user32.dll")]
+public static extern bool IsWindowVisible(IntPtr hWnd);
+[DllImport("user32.dll")]
+public static extern bool IsWindow(IntPtr hWnd);
+[DllImport("user32.dll")]
+public static extern bool DestroyIcon(IntPtr hIcon);
+
+public static IntPtr GetHostWindow() {
+    IntPtr hWnd = GetConsoleWindow();
+    if (hWnd == IntPtr.Zero) return IntPtr.Zero;
+    IntPtr root = GetAncestor(hWnd, 3); // GA_ROOTOWNER: targets Windows Terminal wrapper if present, or conhost.exe directly
+    return (root != IntPtr.Zero) ? root : hWnd;
+}
 '
-    $hideConsoleTimer = New-Object System.Windows.Forms.Timer
-    $hideConsoleTimer.Interval = 9000
-    $hideConsoleTimer.Add_Tick({
-            $hideConsoleTimer.Stop()
-            $hideConsoleTimer.Dispose()
-            $consolePtr = [Console.Window]::GetConsoleWindow()
-            if ($consolePtr -ne [IntPtr]::Zero) {
-                [Console.Window]::ShowWindow($consolePtr, 0) | Out-Null
-            }
-        })
-    $hideConsoleTimer.Start()
 }
 
+if (-not ('MiniPass.WinHelloInterop' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace MiniPass {
+    [ComImport]
+    [Guid("39E050C3-4E74-441A-8DC0-B81104DF949C")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIInspectable)]
+    public interface IUserConsentVerifierInterop {
+        IntPtr RequestVerificationForWindowAsync(
+            IntPtr appWindow,
+            [MarshalAs(UnmanagedType.HString)] string message,
+            ref Guid riid
+        );
+    }
+
+    public static class WinHelloHelper {
+        [DllImport("combase.dll", PreserveSig = false)]
+        private static extern void RoGetActivationFactory(
+            [MarshalAs(UnmanagedType.HString)] string activatableClassId,
+            ref Guid iid,
+            [MarshalAs(UnmanagedType.Interface)] out object factory
+        );
+
+        public static IntPtr RequestForWindow(IntPtr hwnd, string message) {
+            Guid interopGuid = new Guid("39E050C3-4E74-441A-8DC0-B81104DF949C");
+            object factory = null;
+            try {
+                RoGetActivationFactory("Windows.Security.Credentials.UI.UserConsentVerifier", ref interopGuid, out factory);
+                var interop = (IUserConsentVerifierInterop)factory;
+                
+                // IID for IAsyncOperation<UserConsentVerificationResult>
+                Guid asyncOpGuid = new Guid("A440423B-544C-5281-8C12-4A429A0B6B5C");
+                return interop.RequestVerificationForWindowAsync(hwnd, message, ref asyncOpGuid);
+            }
+            finally {
+                if (factory != null && Marshal.IsComObject(factory)) {
+                    Marshal.ReleaseComObject(factory);
+                }
+            }
+        }
+    }
+}
+'@
+}
+
+function Invoke-WinRtAsync {
+    param($AsyncOp, [Type]$ResultType)
+    $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethod
+    })[0].MakeGenericMethod($ResultType)
+    $task = $asTask.Invoke($null, @($AsyncOp))
+    $asyncResult = [System.IAsyncResult]$task
+    while (-not $asyncResult.AsyncWaitHandle.WaitOne(20)) {
+		[System.Windows.Forms.Application]::DoEvents()
+	}
+    if ($task.IsFaulted) {
+        throw $task.Exception.InnerException
+    }
+    return $task.Result
+}
+
+function Test-WindowsHelloAvailable {
+    try {
+        $op = [Windows.Security.Credentials.UI.UserConsentVerifier]::CheckAvailabilityAsync()
+        $res = Invoke-WinRtAsync -AsyncOp $op -ResultType ([Windows.Security.Credentials.UI.UserConsentVerifierAvailability])
+        return ($res -eq [Windows.Security.Credentials.UI.UserConsentVerifierAvailability]::Available)
+    }
+    catch { return $false }
+}
+
+function Request-WindowsHelloVerification {
+    param(
+        [string]$Message = "Verify your identity to unlock MiniPass Vault",
+        [IntPtr]$OwnerHandle = [IntPtr]::Zero
+    )
+    try {
+        $op = $null
+
+        if ($OwnerHandle -ne [IntPtr]::Zero -and [Console.Window]::IsWindow($OwnerHandle)) {
+            $opPtr = [IntPtr]::Zero
+            try {
+                $opPtr = [MiniPass.WinHelloHelper]::RequestForWindow($OwnerHandle, $Message)
+                if ($opPtr -ne [IntPtr]::Zero) {
+                    $op = [System.Runtime.InteropServices.Marshal]::GetObjectForIUnknown($opPtr)
+                }
+            }
+            catch {
+                $op = $null
+            }
+            finally {
+                if ($opPtr -ne [IntPtr]::Zero) {
+                    [System.Runtime.InteropServices.Marshal]::Release($opPtr) | Out-Null
+                }
+            }
+        }
+
+        if ($null -eq $op) {
+            $op = [Windows.Security.Credentials.UI.UserConsentVerifier]::RequestVerificationAsync($Message)
+        }
+        
+        $res = Invoke-WinRtAsync -AsyncOp $op -ResultType ([Windows.Security.Credentials.UI.UserConsentVerificationResult])
+        return ($res -eq [Windows.Security.Credentials.UI.UserConsentVerificationResult]::Verified)
+    }
+    catch { return $false }
+}
+
+function Save-WhfbWrappedKey {
+    param([byte[]]$AesKey, [string]$MasterPassword, [string]$OutPath)
+    Add-Type -AssemblyName System.Security
+    $payload = [PSCustomObject]@{
+        KeyB64  = [Convert]::ToBase64String($AesKey)
+        PassB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($MasterPassword))
+    } | ConvertTo-Json -Compress
+    $plainBytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+    # Scope = CurrentUser ties decryption strictly to your Windows logon session
+    $protectedBytes = [System.Security.Cryptography.ProtectedData]::Protect(
+        $plainBytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser
+    )
+    [System.IO.File]::WriteAllBytes($OutPath, $protectedBytes)
+    [Array]::Clear($plainBytes, 0, $plainBytes.Length)
+}
+
+function Get-WhfbWrappedKey {
+    param([string]$InPath)
+    if (-not (Test-Path -LiteralPath $InPath)) { return $null }
+    Add-Type -AssemblyName System.Security
+    try {
+        $protectedBytes = [System.IO.File]::ReadAllBytes($InPath)
+        $plainBytes = [System.Security.Cryptography.ProtectedData]::Unprotect(
+            $protectedBytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser
+        )
+        $obj = ([System.Text.Encoding]::UTF8.GetString($plainBytes)) | ConvertFrom-Json
+        [Array]::Clear($plainBytes, 0, $plainBytes.Length)
+        return @{
+            AesKey   = [Convert]::FromBase64String($obj.KeyB64)
+            Password = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($obj.PassB64))
+        }
+    }
+    catch { return $null }
+}
+
+function Remove-WhfbWrappedKey {
+    param([string]$InPath = $script:WhfbKeyPath)
+    if (-not [string]::IsNullOrWhiteSpace($InPath) -and (Test-Path -LiteralPath $InPath)) {
+        try {
+            # Overwrite with zeros before deleting
+            $len = (Get-Item -LiteralPath $InPath).Length
+            if ($len -gt 0) {
+                [System.IO.File]::WriteAllBytes($InPath, (New-Object byte[] $len))
+            }
+            Remove-Item -LiteralPath $InPath -Force -ErrorAction Stop
+        }
+        catch {
+            Remove-Item -LiteralPath $InPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+$toggleConsoleAction = {
+    $consolePtr = [Console.Window]::GetHostWindow()
+    if ($consolePtr -eq [IntPtr]::Zero) {
+        [System.Windows.Forms.MessageBox]::Show("No console window is attached to this process.", "Console Window", "OK", "Information") | Out-Null
+        return
+    }
+    if ([Console.Window]::IsWindowVisible($consolePtr)) {
+        [Console.Window]::ShowWindow($consolePtr, 0) | Out-Null # SW_HIDE
+    }
+    else {
+        [Console.Window]::ShowWindow($consolePtr, 9) | Out-Null # SW_RESTORE (un-minimizes and brings to front)
+    }
+}
+
+$getConsoleMenuLabel = {
+    $consolePtr = [Console.Window]::GetHostWindow()
+    if ($consolePtr -ne [IntPtr]::Zero -and [Console.Window]::IsWindowVisible($consolePtr)) {
+        return "Hide Console Window"
+    }
+    return "Show Console Window"
+}
+write-host "This will be automatically hidden after a few seconds."
+
+$script:InitialLoginShown = $false
 $script:mutexCreated = $false
 $script:instanceMutex = New-Object System.Threading.Mutex($true, "Local\MiniPassVault_SingleInstance_Mutex", [ref]$script:mutexCreated)
 $script:wakeEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, "Local\MiniPassVault_WakeUp_Event")
@@ -79,8 +274,10 @@ if (-not (Test-Path $ConfigPath)) {
         DefaultPasswordLength = 20
         LockOnMinimize        = $false
         MinimizeToTray        = $true
-        IsDarkTheme           = $true
+        MinimizeAfterCopy     = $false
+		IsDarkTheme           = $true
         DoubleClickAction     = "CopyPass"
+        HiddenColumns         = @()
     }
     $defaultConfig | ConvertTo-Json -Depth 2 | Set-Content -Path $ConfigPath -Encoding UTF8
 }
@@ -108,8 +305,19 @@ $MaxHistoryPerEntry = if ($null -ne $config.MaxHistoryPerEntry) { [int]$config.M
 $DefaultPasswordLength = if ($null -ne $config.DefaultPasswordLength) { [int]$config.DefaultPasswordLength } else { 20 }
 $LockOnMinimize = if ($null -ne $config.LockOnMinimize) { [bool]$config.LockOnMinimize }       else { $false }
 $MinimizeToTray = if ($null -ne $config.MinimizeToTray) { [bool]$config.MinimizeToTray }       else { $true }
+$MinimizeAfterCopy = if ($null -ne $config.MinimizeAfterCopy) { [bool]$config.MinimizeAfterCopy }    else { $false }
 $script:isDarkTheme = if ($null -ne $config.IsDarkTheme) { [bool]$config.IsDarkTheme }          else { $true }
+$script:EnableWhfb = if ($null -ne $config.EnableWhfb) { [bool]$config.EnableWhfb } else { $false }
+$script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($CertPath, ".whfb")
 $DoubleClickAction = if (-not [string]::IsNullOrWhiteSpace($config.DoubleClickAction)) { [string]$config.DoubleClickAction } else { "CopyPass" }
+$script:hiddenGridCols = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+if ($null -ne $config.HiddenColumns) {
+    foreach ($hc in $config.HiddenColumns) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$hc)) {
+            [void]$script:hiddenGridCols.Add([string]$hc)
+        }
+    }
+}
 
 function Save-AppConfig {
     $cfgObj = [ordered]@{
@@ -124,9 +332,12 @@ function Save-AppConfig {
         DefaultPasswordLength = $DefaultPasswordLength
         LockOnMinimize        = $LockOnMinimize
         MinimizeToTray        = $MinimizeToTray
+        MinimizeAfterCopy     = $MinimizeAfterCopy
         IsDarkTheme           = $script:isDarkTheme
         DoubleClickAction     = $DoubleClickAction
         TrashRetentionDays    = $TrashRetentionDays
+        EnableWhfb            = $script:EnableWhfb
+        HiddenColumns         = @($script:hiddenGridCols)		
     }
     $cfgObj | ConvertTo-Json -Depth 2 | Set-Content -Path $ConfigPath -Encoding UTF8
 }
@@ -186,25 +397,91 @@ function Protect-Bytes {
     $aes = [System.Security.Cryptography.Aes]::Create()
     $aes.Key = $Key
     $aes.GenerateIV()
+    [byte[]]$iv = $aes.IV
     $encryptor = $aes.CreateEncryptor()
     [byte[]]$cipher = $encryptor.TransformFinalBlock($PlainBytes, 0, $PlainBytes.Length)
-    return @{ Cipher = $cipher; IV = [byte[]]$aes.IV }
+    $encryptor.Dispose()
+    $aes.Dispose()
+
+    # Encrypt-then-MAC: HMAC-SHA256 over IV || Cipher
+    $authBuf = New-Object byte[] ($iv.Length + $cipher.Length)
+    [Buffer]::BlockCopy($iv, 0, $authBuf, 0, $iv.Length)
+    [Buffer]::BlockCopy($cipher, 0, $authBuf, $iv.Length, $cipher.Length)
+
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256 -ArgumentList (, $Key)
+    [byte[]]$tag = $hmac.ComputeHash($authBuf)
+    $hmac.Dispose()
+
+    [byte[]]$taggedCipher = New-Object byte[] ($cipher.Length + 32)
+    [Buffer]::BlockCopy($cipher, 0, $taggedCipher, 0, $cipher.Length)
+    [Buffer]::BlockCopy($tag, 0, $taggedCipher, $cipher.Length, 32)
+
+    return @{ Cipher = $taggedCipher; IV = $iv }
 }
 
 function Unprotect-Bytes {
     param([byte[]]$Cipher, [byte[]]$IV, [byte[]]$Key)
+    if ($null -eq $Cipher -or $Cipher.Length -eq 0) { return [byte[]]@() }
+
+    [byte[]]$rawCipher = $Cipher
+    $isAuthenticated = $false
+
+    # Check if ciphertext includes a trailing 32-byte HMAC-SHA256 tag (leaving >= 16 bytes of AES block data)
+    if ($Cipher.Length -ge 48 -and (($Cipher.Length - 32) % 16 -eq 0)) {
+        $payloadLen = $Cipher.Length - 32
+        $candidateCipher = New-Object byte[] $payloadLen
+        $storedTag = New-Object byte[] 32
+        [Buffer]::BlockCopy($Cipher, 0, $candidateCipher, 0, $payloadLen)
+        [Buffer]::BlockCopy($Cipher, $payloadLen, $storedTag, 0, 32)
+
+        $authBuf = New-Object byte[] ($IV.Length + $payloadLen)
+        [Buffer]::BlockCopy($IV, 0, $authBuf, 0, $IV.Length)
+        [Buffer]::BlockCopy($candidateCipher, 0, $authBuf, $IV.Length, $payloadLen)
+
+        $hmac = New-Object System.Security.Cryptography.HMACSHA256 -ArgumentList (, $Key)
+        [byte[]]$computedTag = $hmac.ComputeHash($authBuf)
+        $hmac.Dispose()
+
+        $diff = 0
+        for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($storedTag[$i] -bxor $computedTag[$i]) }
+        if ($diff -eq 0) {
+            $rawCipher = $candidateCipher
+            $isAuthenticated = $true
+        }
+        elseif ($Cipher.Length % 16 -ne 0) {
+            throw [System.Security.Cryptography.CryptographicException]::new("Ciphertext HMAC integrity check failed.")
+        }
+    }
+
     $aes = [System.Security.Cryptography.Aes]::Create()
     $aes.Key = $Key
     $aes.IV = $IV
     $decryptor = $aes.CreateDecryptor()
-    return [byte[]]$decryptor.TransformFinalBlock($Cipher, 0, $Cipher.Length)
+    try {
+        return [byte[]]$decryptor.TransformFinalBlock($rawCipher, 0, $rawCipher.Length)
+    }
+    catch {
+        if (-not $isAuthenticated) {
+            throw [System.Security.Cryptography.CryptographicException]::new("Decryption or integrity check failed.")
+        }
+        throw
+    }
+    finally {
+        $decryptor.Dispose()
+        $aes.Dispose()
+    }
 }
 
 function Protect-Secret {
     param([string]$PlainText, [byte[]]$Key)
     if ($null -eq $PlainText) { $PlainText = "" }
     [byte[]]$bytes = [System.Text.Encoding]::UTF8.GetBytes($PlainText)
-    return Protect-Bytes -PlainBytes $bytes -Key $Key
+    try {
+        return Protect-Bytes -PlainBytes $bytes -Key $Key
+    }
+    finally {
+        if ($bytes.Length -gt 0) { [Array]::Clear($bytes, 0, $bytes.Length) }
+    }
 }
 
 function Unprotect-Secret {
@@ -212,7 +489,12 @@ function Unprotect-Secret {
     if ($null -eq $Cipher -or $Cipher.Length -eq 0) { return "" }
     [byte[]]$plainBytes = Unprotect-Bytes -Cipher $Cipher -IV $IV -Key $Key
     if ($null -eq $plainBytes -or $plainBytes.Length -eq 0) { return "" }
-    return [System.Text.Encoding]::UTF8.GetString($plainBytes)
+    try {
+        return [System.Text.Encoding]::UTF8.GetString($plainBytes)
+    }
+    finally {
+        [Array]::Clear($plainBytes, 0, $plainBytes.Length)
+    }
 }
 
 function Get-PasswordStrength {
@@ -321,6 +603,7 @@ function Get-TotpCode {
     $hmac = New-Object System.Security.Cryptography.HMACSHA1 -ArgumentList (, $secretBytes)
     [byte[]]$hash = $hmac.ComputeHash($counterBytes)
     $hmac.Dispose()
+	[Array]::Clear($secretBytes, 0, $secretBytes.Length)
 
     $offset = $hash[$hash.Length - 1] -band 0x0F
     $binary = (($hash[$offset] -band 0x7F) -shl 24) -bor
@@ -341,40 +624,52 @@ function Save-EncryptedBase64PfxFile {
         [string]$OutFile
     )
     [byte[]]$pfxBytes = $Cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $Password)
-    $encPfx = Protect-Bytes -PlainBytes $pfxBytes -Key $AesKey
+    try {
+        $encPfx = Protect-Bytes -PlainBytes $pfxBytes -Key $AesKey
 
-    $payload = New-Object byte[] ($encPfx.IV.Length + $encPfx.Cipher.Length)
-    [Buffer]::BlockCopy($encPfx.IV, 0, $payload, 0, $encPfx.IV.Length)
-    [Buffer]::BlockCopy($encPfx.Cipher, 0, $payload, $encPfx.IV.Length, $encPfx.Cipher.Length)
+        $payload = New-Object byte[] ($encPfx.IV.Length + $encPfx.Cipher.Length)
+        [Buffer]::BlockCopy($encPfx.IV, 0, $payload, 0, $encPfx.IV.Length)
+        [Buffer]::BlockCopy($encPfx.Cipher, 0, $payload, $encPfx.IV.Length, $encPfx.Cipher.Length)
 
-    $pfxBase64 = [Convert]::ToBase64String($payload)
-    Set-Content -Path $OutFile -Value $pfxBase64 -Encoding ASCII -NoNewline
-
-    [Array]::Clear($pfxBytes, 0, $pfxBytes.Length)
+        $pfxBase64 = [Convert]::ToBase64String($payload)
+        Set-Content -Path $OutFile -Value $pfxBase64 -Encoding ASCII -NoNewline
+    }
+    finally {
+        if ($null -ne $pfxBytes -and $pfxBytes.Length -gt 0) {
+            [Array]::Clear($pfxBytes, 0, $pfxBytes.Length)
+        }
+    }
 }
 
 function New-AndSaveEncryptedPfx {
     param([string]$Password, [byte[]]$AesKey, [string]$OutFile)
 
     $rsa = [System.Security.Cryptography.RSA]::Create(2048)
-    $req = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest(
-        "CN=MiniPassVaultCert",
-        $rsa,
-        [System.Security.Cryptography.HashAlgorithmName]::SHA256,
-        [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
-    )
-    $now = [DateTimeOffset]::UtcNow
-    $tempCert = $req.CreateSelfSigned($now.AddDays(-1), $now.AddYears(10))
+    $tempCert = $null
+    [byte[]]$pfxBytes = $null
+    try {
+        $req = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=MiniPassVaultCert",
+            $rsa,
+            [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+            [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
+        )
+        $now = [DateTimeOffset]::UtcNow
+        $tempCert = $req.CreateSelfSigned($now.AddDays(-1), $now.AddYears(10))
 
-    Save-EncryptedBase64PfxFile -Cert $tempCert -Password $Password -AesKey $AesKey -OutFile $OutFile
+        Save-EncryptedBase64PfxFile -Cert $tempCert -Password $Password -AesKey $AesKey -OutFile $OutFile
 
-    [byte[]]$pfxBytes = $tempCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $Password)
-    $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
-    $memCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($pfxBytes, $Password, $flags)
-    [Array]::Clear($pfxBytes, 0, $pfxBytes.Length)
-    $tempCert.Dispose()
-    $rsa.Dispose()
-    return $memCert
+        $pfxBytes = $tempCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $Password)
+        $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+        return [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($pfxBytes, $Password, $flags)
+    }
+    finally {
+        if ($null -ne $pfxBytes -and $pfxBytes.Length -gt 0) {
+            [Array]::Clear($pfxBytes, 0, $pfxBytes.Length)
+        }
+        if ($null -ne $tempCert) { $tempCert.Dispose() }
+        if ($null -ne $rsa) { $rsa.Dispose() }
+    }
 }
 
 function Import-EncryptedBase64PfxFile {
@@ -386,10 +681,15 @@ function Import-EncryptedBase64PfxFile {
     [Buffer]::BlockCopy($payload, 0, $iv, 0, 16)
     [Buffer]::BlockCopy($payload, 16, $cipher, 0, $cipher.Length)
     [byte[]]$pfxBytes = Unprotect-Bytes -Cipher $cipher -IV $iv -Key $AesKey
-    $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
-    $memCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($pfxBytes, $Password, $flags)
-    [Array]::Clear($pfxBytes, 0, $pfxBytes.Length)
-    return $memCert
+    try {
+        $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+        return [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($pfxBytes, $Password, $flags)
+    }
+    finally {
+        if ($null -ne $pfxBytes -and $pfxBytes.Length -gt 0) {
+            [Array]::Clear($pfxBytes, 0, $pfxBytes.Length)
+        }
+    }
 }
 
 function Get-CryptoIndex {
@@ -606,7 +906,8 @@ function Show-TextPromptDialog {
         [string]$Title,
         [string]$LabelText,
         [string]$DefaultValue = "",
-        [bool]$IsPassword = $false
+        [bool]$IsPassword = $false,
+        [System.Windows.Forms.IWin32Window]$Owner = $null
     )
     $t = Get-Theme
 
@@ -662,11 +963,21 @@ function Show-TextPromptDialog {
     $dlg.AcceptButton = $btnOk
     $dlg.CancelButton = $btnCancel
 
-    if ($dlg.ShowDialog() -eq "OK") {
-        if ($IsPassword) { return $txt.Text }
-        return $txt.Text.Trim()
+    $val = $null
+    try {
+        $res = if ($null -ne $Owner) { $dlg.ShowDialog($Owner) } else { $dlg.ShowDialog() }
+        if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
+            $val = $txt.Text
+            if ($IsPassword) { return $val }
+            return $val.Trim()
+        }
+        return $null
     }
-    return $null
+    finally {
+        $val = $null
+        $txt.Clear()
+        $dlg.Dispose()
+    }
 }
 
 $script:conn = $null
@@ -722,29 +1033,45 @@ function Write-DualEncryptedVaultFile {
     $vDir = Split-Path -Path $TargetPath -Parent
     if ($vDir -and -not (Test-Path $vDir)) { New-Item -ItemType Directory -Path $vDir -Force | Out-Null }
 
-    $jsonText = $StoreObj | ConvertTo-Json -Depth 10 -Compress
-    $outerEnc = Protect-Secret -PlainText $jsonText -Key $Key
-    [byte[]]$iv = $outerEnc.IV
-    [byte[]]$cipher = $outerEnc.Cipher
+    $jsonText = $null
+    [byte[]]$authBuffer = $null
+    try {
+        $jsonText = $StoreObj | ConvertTo-Json -Depth 10 -Compress
+        $outerEnc = Protect-Secret -PlainText $jsonText -Key $Key
+        $jsonText = $null
 
-    $authBuffer = New-Object byte[] (32 + $cipher.Length)
-    [Buffer]::BlockCopy($Salt, 0, $authBuffer, 0, 16)
-    [Buffer]::BlockCopy($iv, 0, $authBuffer, 16, 16)
-    [Buffer]::BlockCopy($cipher, 0, $authBuffer, 32, $cipher.Length)
+        [byte[]]$iv = $outerEnc.IV
+        [byte[]]$cipher = $outerEnc.Cipher
 
-    $hmac = New-Object System.Security.Cryptography.HMACSHA256 -ArgumentList (, $Key)
-    [byte[]]$tag = $hmac.ComputeHash($authBuffer)
-    $hmac.Dispose()
+        $authBuffer = New-Object byte[] (32 + $cipher.Length)
+        [Buffer]::BlockCopy($Salt, 0, $authBuffer, 0, 16)
+        [Buffer]::BlockCopy($iv, 0, $authBuffer, 16, 16)
+        [Buffer]::BlockCopy($cipher, 0, $authBuffer, 32, $cipher.Length)
 
-    [byte[]]$fileBytes = New-Object byte[] (64 + $cipher.Length)
-    [Buffer]::BlockCopy($Salt, 0, $fileBytes, 0, 16)
-    [Buffer]::BlockCopy($iv, 0, $fileBytes, 16, 16)
-    [Buffer]::BlockCopy($tag, 0, $fileBytes, 32, 32)
-    [Buffer]::BlockCopy($cipher, 0, $fileBytes, 64, $cipher.Length)
+        $hmac = New-Object System.Security.Cryptography.HMACSHA256 -ArgumentList (, $Key)
+        try {
+            [byte[]]$tag = $hmac.ComputeHash($authBuffer)
+        }
+        finally {
+            $hmac.Dispose()
+        }
 
-    $tmpPath = "$TargetPath.tmp"
-    [System.IO.File]::WriteAllBytes($tmpPath, $fileBytes)
-    Move-Item -Path $tmpPath -Destination $TargetPath -Force
+        [byte[]]$fileBytes = New-Object byte[] (64 + $cipher.Length)
+        [Buffer]::BlockCopy($Salt, 0, $fileBytes, 0, 16)
+        [Buffer]::BlockCopy($iv, 0, $fileBytes, 16, 16)
+        [Buffer]::BlockCopy($tag, 0, $fileBytes, 32, 32)
+        [Buffer]::BlockCopy($cipher, 0, $fileBytes, 64, $cipher.Length)
+
+        $tmpPath = "$TargetPath.tmp"
+        [System.IO.File]::WriteAllBytes($tmpPath, $fileBytes)
+        Move-Item -Path $tmpPath -Destination $TargetPath -Force
+    }
+    finally {
+        $jsonText = $null
+        if ($null -ne $authBuffer -and $authBuffer.Length -gt 0) {
+            [Array]::Clear($authBuffer, 0, $authBuffer.Length)
+        }
+    }
 }
 
 function Save-EncryptedVaultFile {
@@ -763,53 +1090,69 @@ function Open-EncryptedVaultFile {
     $storedTag = New-Object byte[] 32
     $cipherLen = $fileBytes.Length - 64
     $cipher = New-Object byte[] $cipherLen
-
     [Buffer]::BlockCopy($fileBytes, 0, $salt, 0, 16)
     [Buffer]::BlockCopy($fileBytes, 16, $iv, 0, 16)
     [Buffer]::BlockCopy($fileBytes, 32, $storedTag, 0, 32)
     [Buffer]::BlockCopy($fileBytes, 64, $cipher, 0, $cipherLen)
 
     [byte[]]$candidateKey = Get-DerivedKey -Password $Password -Salt $salt
+    [byte[]]$authBuffer = $null
+    $jsonText = $null
+    $unlocked = $false
 
-    $authBuffer = New-Object byte[] (32 + $cipherLen)
-    [Buffer]::BlockCopy($salt, 0, $authBuffer, 0, 16)
-    [Buffer]::BlockCopy($iv, 0, $authBuffer, 16, 16)
-    [Buffer]::BlockCopy($cipher, 0, $authBuffer, 32, $cipherLen)
+    try {
+        $authBuffer = New-Object byte[] (32 + $cipherLen)
+        [Buffer]::BlockCopy($salt, 0, $authBuffer, 0, 16)
+        [Buffer]::BlockCopy($iv, 0, $authBuffer, 16, 16)
+        [Buffer]::BlockCopy($cipher, 0, $authBuffer, 32, $cipherLen)
 
-    $hmac = New-Object System.Security.Cryptography.HMACSHA256 -ArgumentList (, $candidateKey)
-    [byte[]]$computedTag = $hmac.ComputeHash($authBuffer)
-    $hmac.Dispose()
+        $hmac = New-Object System.Security.Cryptography.HMACSHA256 -ArgumentList (, $candidateKey)
+        try {
+            [byte[]]$computedTag = $hmac.ComputeHash($authBuffer)
+        }
+        finally {
+            $hmac.Dispose()
+        }
 
-    $diff = 0
-    for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($storedTag[$i] -bxor $computedTag[$i]) }
-    if ($diff -ne 0) {
-        [Array]::Clear($candidateKey, 0, $candidateKey.Length)
-        return $false
+        $diff = 0
+        for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($storedTag[$i] -bxor $computedTag[$i]) }
+        if ($diff -ne 0) { return $false }
+
+        $jsonText = Unprotect-Secret -Cipher $cipher -IV $iv -Key $candidateKey
+        $parsed = $jsonText | ConvertFrom-Json
+        $jsonText = $null
+
+        $grpList = New-Object System.Collections.Generic.List[object]
+        foreach ($g in $parsed.groups) { $grpList.Add($g) }
+
+        $entList = New-Object System.Collections.Generic.List[object]
+        foreach ($e in $parsed.entries) {
+            if ($null -eq $e.history) { $e | Add-Member -NotePropertyName history -NotePropertyValue @() -Force }
+            if ($null -eq $e.extra_fields) { $e | Add-Member -NotePropertyName extra_fields -NotePropertyValue @() -Force }
+            if ($null -eq $e.attachments) { $e | Add-Member -NotePropertyName attachments -NotePropertyValue @() -Force }
+            $entList.Add($e)
+        }
+
+        $script:vaultSalt = $salt
+        $script:aesKey = $candidateKey
+        $script:vaultStore = [PSCustomObject]@{
+            nextGroupId = [int]$parsed.nextGroupId
+            nextEntryId = [int]$parsed.nextEntryId
+            groups      = $grpList
+            entries     = $entList
+        }
+        $unlocked = $true
+        return $true
     }
-
-    $jsonText = Unprotect-Secret -Cipher $cipher -IV $iv -Key $candidateKey
-    $parsed = $jsonText | ConvertFrom-Json
-
-    $grpList = New-Object System.Collections.Generic.List[object]
-    foreach ($g in $parsed.groups) { $grpList.Add($g) }
-
-    $entList = New-Object System.Collections.Generic.List[object]
-    foreach ($e in $parsed.entries) {
-        if ($null -eq $e.history) { $e | Add-Member -NotePropertyName history -NotePropertyValue @() -Force }
-        if ($null -eq $e.extra_fields) { $e | Add-Member -NotePropertyName extra_fields -NotePropertyValue @() -Force }
-        if ($null -eq $e.attachments) { $e | Add-Member -NotePropertyName attachments -NotePropertyValue @() -Force }
-        $entList.Add($e)
+    finally {
+        $jsonText = $null
+        if ($null -ne $authBuffer -and $authBuffer.Length -gt 0) {
+            [Array]::Clear($authBuffer, 0, $authBuffer.Length)
+        }
+        if (-not $unlocked -and $null -ne $candidateKey) {
+            [Array]::Clear($candidateKey, 0, $candidateKey.Length)
+        }
     }
-
-    $script:vaultSalt = $salt
-    $script:aesKey = $candidateKey
-    $script:vaultStore = [PSCustomObject]@{
-        nextGroupId = [int]$parsed.nextGroupId
-        nextEntryId = [int]$parsed.nextEntryId
-        groups      = $grpList
-        entries     = $entList
-    }
-    return $true
 }
 
 function Initialize-VaultDatabase {
@@ -951,7 +1294,6 @@ CREATE TABLE IF NOT EXISTS entry_attachments (
 function Invoke-AutoPurgeTrash {
     if ($TrashRetentionDays -le 0) { return 0 }
     $cutoffUtc = [DateTime]::UtcNow.AddDays(-$TrashRetentionDays)
-
     if ($script:vaultMode -eq "File") {
         if ($null -eq $script:vaultStore) { return 0 }
         $removed = 0
@@ -1058,9 +1400,11 @@ $newVaultAction = {
     $baseName = [System.IO.Path]::GetFileNameWithoutExtension($picked)
     $parentDir = Split-Path -Path $picked -Parent
     $script:CertPath = Join-Path (Join-Path $parentDir "certs") "${baseName}_cert.pfx.b64"
+	$script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
     if (Test-Path $script:CertPath) {
-        Remove-Item -Path $script:CertPath -Force -ErrorAction SilentlyContinue
-    }
+		Remove-Item -Path $script:CertPath -Force -ErrorAction SilentlyContinue
+	}
+	Remove-WhfbWrappedKey -InPath $script:WhfbKeyPath
 
     $null = Initialize-VaultDatabase -TargetVaultPath $VaultPath
     $script:aesKey = $null
@@ -1088,6 +1432,7 @@ $newVaultAction = {
         }
         $script:VaultPath = $prevVault
         $script:CertPath = $prevCert
+		$script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
         $script:vaultMode = $prevMode
         if ($prevMode -eq "SQLite") {
             $null = Initialize-VaultDatabase -TargetVaultPath $VaultPath
@@ -1294,7 +1639,9 @@ function Set-RoundedRegion {
     $path.AddArc(($Ctrl.Width - $d), ($Ctrl.Height - $d), $d, $d, 0, 90)
     $path.AddArc(0, ($Ctrl.Height - $d), $d, $d, 90, 90)
     $path.CloseFigure()
+    $oldRegion = $Ctrl.Region
     $Ctrl.Region = New-Object System.Drawing.Region($path)
+    if ($null -ne $oldRegion) { $oldRegion.Dispose() }
     $path.Dispose()
 }
 
@@ -1485,22 +1832,28 @@ function Show-VaultUnlockDialog {
     $txtConfirmMaster.UseSystemPasswordChar = $true
     $confirmBoxWrap.Controls.Add($txtConfirmMaster)
 
-    $btnNewLogin = New-Object System.Windows.Forms.Button
-    $btnNewLogin.Text = "New Vault..."
-    $btnNewLogin.Size = New-Object System.Drawing.Size(96, 32)
+        $btnNewLogin = New-Object System.Windows.Forms.Button
+    $btnNewLogin.Text = "New..."
+    $btnNewLogin.Size = New-Object System.Drawing.Size(64, 32)
     $btnNewLogin.Visible = $AllowSwitch
     Style-DialogButton -Btn $btnNewLogin -Role "Subtle"
     $loginForm.Controls.Add($btnNewLogin)
 
     $btnSwitchLogin = New-Object System.Windows.Forms.Button
     $btnSwitchLogin.Text = "Switch..."
-    $btnSwitchLogin.Size = New-Object System.Drawing.Size(82, 32)
+    $btnSwitchLogin.Size = New-Object System.Drawing.Size(72, 32)
     $btnSwitchLogin.Visible = $AllowSwitch
     Style-DialogButton -Btn $btnSwitchLogin -Role "Subtle"
     $loginForm.Controls.Add($btnSwitchLogin)
 
+    $btnWhfb = New-Object System.Windows.Forms.Button
+    $btnWhfb.Text = "Windows Hello"
+    $btnWhfb.Size = New-Object System.Drawing.Size(112, 32)
+    Style-DialogButton -Btn $btnWhfb -Role "Subtle"
+    $loginForm.Controls.Add($btnWhfb)
+
     $btnUnlock = New-Object System.Windows.Forms.Button
-    $btnUnlock.Size = New-Object System.Drawing.Size(100, 32)
+    $btnUnlock.Size = New-Object System.Drawing.Size(92, 32)
     $btnUnlock.DialogResult = [System.Windows.Forms.DialogResult]::OK
     Style-DialogButton -Btn $btnUnlock -Role "Primary"
     $loginForm.AcceptButton = $btnUnlock
@@ -1508,11 +1861,74 @@ function Show-VaultUnlockDialog {
 
     $btnExit = New-Object System.Windows.Forms.Button
     $btnExit.Text = "Cancel"
-    $btnExit.Size = New-Object System.Drawing.Size(87, 32)
+    $btnExit.Size = New-Object System.Drawing.Size(74, 32)
     $btnExit.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     Style-DialogButton -Btn $btnExit -Role "Default"
     $loginForm.CancelButton = $btnExit
     $loginForm.Controls.Add($btnExit)
+
+    $tryWhfbUnlock = {
+		$btnWhfb.Enabled = $false
+		try{
+			if (-not (Request-WindowsHelloVerification -Message "Unlock $(Split-Path $VaultPath -Leaf)" -OwnerHandle $loginForm.Handle)) {
+				return $false
+			}
+		}
+		finally {
+			if (-not $loginForm.IsDisposed) { $btnWhfb.Enabled = $true }
+		}
+        $unwrapped = Get-WhfbWrappedKey -InPath $script:WhfbKeyPath
+        if ($null -eq $unwrapped) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Windows Hello cache missing or invalid. Please unlock with your Master Password once to re-link.",
+                "Windows Hello", "OK", "Warning"
+            ) | Out-Null
+            return $false
+        }
+
+        try {
+            if ($script:vaultMode -eq "File") {
+                if (Open-EncryptedVaultFile -TargetPath $VaultPath -Password $unwrapped.Password) {
+                    if ($null -ne $unwrapped.AesKey) {
+                        [Array]::Clear($unwrapped.AesKey, 0, $unwrapped.AesKey.Length)
+                    }
+                    if (-not (Test-Path $CertPath)) {
+                        $script:vaultCert = New-AndSaveEncryptedPfx -Password $unwrapped.Password -AesKey $script:aesKey -OutFile $CertPath
+                    }
+                    else {
+                        $script:vaultCert = Import-EncryptedBase64PfxFile -InFile $CertPath -Password $unwrapped.Password -AesKey $script:aesKey
+                    }
+                    return $true
+                }
+            }
+            else {
+                $script:aesKey = $unwrapped.AesKey
+                if (-not (Test-Path $CertPath)) {
+                    $script:vaultCert = New-AndSaveEncryptedPfx -Password $unwrapped.Password -AesKey $script:aesKey -OutFile $CertPath
+                }
+                else {
+                    $script:vaultCert = Import-EncryptedBase64PfxFile -InFile $CertPath -Password $unwrapped.Password -AesKey $script:aesKey
+                }
+                return $true
+            }
+            return $false
+        }
+        finally {
+            if ($null -ne $unwrapped) {
+                $unwrapped.Password = $null
+                $unwrapped.AesKey = $null
+                $unwrapped = $null
+            }
+        }
+    }
+
+    $btnWhfb.Add_Click({
+            if (& $tryWhfbUnlock) {
+                $loginForm.Tag = "WHFB_UNLOCKED"
+                $loginForm.DialogResult = [System.Windows.Forms.DialogResult]::OK
+                $loginForm.Close()
+            }
+        })
 
     $updateLoginDialogMode = {
         param([bool]$CreatingFlag)
@@ -1526,14 +1942,18 @@ function Show-VaultUnlockDialog {
         $lblConfirmPrompt.Visible = $CreatingFlag
         $confirmBoxWrap.Visible = $CreatingFlag
 
+        $whfbReady = (-not $CreatingFlag -and $script:EnableWhfb -and (Test-Path -LiteralPath $script:WhfbKeyPath) -and (Test-WindowsHelloAvailable))
+        $btnWhfb.Visible = $whfbReady
+
         $btnY = if ($CreatingFlag) { 228 } else { 164 }
         $formH = if ($CreatingFlag) { 318 } else { 255 }
 
         $btnNewLogin.Location = New-Object System.Drawing.Point(20, $btnY)
-        $btnSwitchLogin.Location = New-Object System.Drawing.Point(122, $btnY)
-        $btnUnlock.Location = New-Object System.Drawing.Point(242, $btnY)
-        $btnExit.Location = New-Object System.Drawing.Point(348, $btnY)
-        $loginForm.Size = New-Object System.Drawing.Size(470, $formH)
+        $btnSwitchLogin.Location = New-Object System.Drawing.Point(88, $btnY)
+        $btnWhfb.Location = New-Object System.Drawing.Point($(if ($AllowSwitch) { 166 } else { 20 }), $btnY)
+        $btnUnlock.Location = New-Object System.Drawing.Point(285, $btnY)
+        $btnExit.Location = New-Object System.Drawing.Point(381, $btnY)
+        $loginForm.Size = New-Object System.Drawing.Size(490, $formH)
 
         $txtMaster.Clear()
         $txtConfirmMaster.Clear()
@@ -1558,8 +1978,12 @@ function Show-VaultUnlockDialog {
                 $baseName = [System.IO.Path]::GetFileNameWithoutExtension($picked)
                 $parentDir = Split-Path -Path $picked -Parent
                 $script:CertPath = Join-Path (Join-Path $parentDir "certs") "${baseName}_cert.pfx.b64"
+                $script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
                 if (Test-Path $script:CertPath) {
                     Remove-Item -Path $script:CertPath -Force -ErrorAction SilentlyContinue
+                }
+                if (Test-Path $script:WhfbKeyPath) {
+					Remove-WhfbWrappedKey -InPath $script:WhfbKeyPath
                 }
                 Save-AppConfig
 
@@ -1575,137 +1999,194 @@ function Show-VaultUnlockDialog {
                 $baseName = [System.IO.Path]::GetFileNameWithoutExtension($picked)
                 $parentDir = Split-Path -Path $picked -Parent
                 $script:CertPath = Join-Path (Join-Path $parentDir "certs") "${baseName}_cert.pfx.b64"
+                $script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
                 Save-AppConfig
 
                 $localCreating = Initialize-VaultDatabase -TargetVaultPath $VaultPath
                 & $updateLoginDialogMode $localCreating
             }
         })
-    while ($true) {
-        $loginForm.DialogResult = [System.Windows.Forms.DialogResult]::None
-        $res = $loginForm.ShowDialog()
-        if ($res -ne [System.Windows.Forms.DialogResult]::OK) {
-            $txtMaster.Clear()
-            $txtConfirmMaster.Clear()
-            $loginForm.Dispose()
-            return $false
-        }
 
-        $masterPass = $txtMaster.Text
-        if ([string]::IsNullOrWhiteSpace($masterPass)) {
-            [System.Windows.Forms.MessageBox]::Show("Password cannot be empty.", "Warning", "OK", "Warning") | Out-Null
-            $txtMaster.Focus()
-            continue
-        }
-
-        if ($localCreating) {
-            if ($masterPass -cne $txtConfirmMaster.Text) {
-                [System.Windows.Forms.MessageBox]::Show("Master Passwords do not match. Please re-enter.", "Password Mismatch", "OK", "Warning") | Out-Null
-                $txtMaster.Clear()
-                $txtConfirmMaster.Clear()
-                $txtMaster.Focus()
-                continue
-            }
- 
-            $salt = New-Object byte[] 16
-            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($salt)
-            $script:aesKey = Get-DerivedKey -Password $masterPass -Salt $salt
-            $script:vaultCert = New-AndSaveEncryptedPfx -Password $masterPass -AesKey $script:aesKey -OutFile $CertPath
-
-            if ($script:vaultMode -eq "File") {
-                $script:vaultSalt = $salt
-                $grpList = New-Object System.Collections.Generic.List[object]
-                $grpList.Add([PSCustomObject]@{
-                        id         = 1
-                        parent_id  = $null
-                        name       = (Protect-FieldBox -PlainText "General" -Key $script:aesKey)
-                        sort_order = 1
-                    })
-                $script:vaultStore = [PSCustomObject]@{
-                    nextGroupId = 2
-                    nextEntryId = 1
-                    groups      = $grpList
-                    entries     = (New-Object System.Collections.Generic.List[object])
+    $loginForm.Add_Shown({
+            $loginForm.Activate()
+			
+            if (-not $ShowWindow) {
+                $consolePtr = [Console.Window]::GetHostWindow()
+                if ($consolePtr -ne [IntPtr]::Zero) {
+                    [Console.Window]::ShowWindow($consolePtr, 0) | Out-Null # SW_HIDE
                 }
-                Save-EncryptedVaultFile
             }
-            else {
-                $verEnc = Protect-Secret -PlainText "VAULT_OK" -Key $script:aesKey
-                $cmd = $script:conn.CreateCommand()
-                $cmd.CommandText = "INSERT INTO meta (id, salt, verifier, ver_iv) VALUES (1, @salt, @ver, @iv);"
-                $cmd.Parameters.AddWithValue("@salt", $salt) | Out-Null
-                $cmd.Parameters.AddWithValue("@ver", $verEnc.Cipher) | Out-Null
-                $cmd.Parameters.AddWithValue("@iv", $verEnc.IV) | Out-Null
-                $cmd.ExecuteNonQuery() | Out-Null
-                $defGrpEnc = Protect-Secret -PlainText "General" -Key $script:aesKey
-                $grpInitCmd = $script:conn.CreateCommand()
-                $grpInitCmd.CommandText = "INSERT INTO groups (parent_id, name, name_iv) VALUES (NULL, @n, @niv);"
-                $grpInitCmd.Parameters.AddWithValue("@n", $defGrpEnc.Cipher) | Out-Null
-                $grpInitCmd.Parameters.AddWithValue("@niv", $defGrpEnc.IV) | Out-Null
-                $grpInitCmd.ExecuteNonQuery() | Out-Null
-            }
-
-            $txtMaster.Clear()
-            $txtConfirmMaster.Clear()
-            $loginForm.Dispose()
-            return $true
-        }
-        else {
-            if ($script:vaultMode -eq "File") {
-                if (Open-EncryptedVaultFile -TargetPath $VaultPath -Password $masterPass) {
-                    if (-not (Test-Path $CertPath)) {
-                        $script:vaultCert = New-AndSaveEncryptedPfx -Password $masterPass -AesKey $script:aesKey -OutFile $CertPath
-                    }
-                    else {
-                        $script:vaultCert = Import-EncryptedBase64PfxFile -InFile $CertPath -Password $masterPass -AesKey $script:aesKey
-                    }
-                    $txtMaster.Clear()
-                    $txtConfirmMaster.Clear()
-                    $loginForm.Dispose()
-                    return $true
+			
+			# Record the first display before reqeusting  verification
+			$isInitialLaunch = -not $script:InitialLoginShown
+			$script:InitialLoginShown = $true
+			
+            if ($isInitialLaunch -and -not $localCreating -and $script:EnableWhfb -and (Test-Path -LiteralPath $script:WhfbKeyPath) -and (Test-WindowsHelloAvailable)) {
+                if (& $tryWhfbUnlock) {
+                    $loginForm.Tag = "WHFB_UNLOCKED"
+                    $loginForm.DialogResult = [System.Windows.Forms.DialogResult]::OK
+                    $loginForm.Close()
                 }
-                [System.Windows.Forms.MessageBox]::Show("Incorrect Master Password or corrupted vault file.", "Access Denied", "OK", "Error") | Out-Null
-                $txtMaster.Clear()
-                $txtMaster.Focus()
-                continue
             }
+        })
 
-            $cmd = $script:conn.CreateCommand()
-            $cmd.CommandText = "SELECT salt, verifier, ver_iv FROM meta WHERE id = 1;"
-            $reader = $cmd.ExecuteReader()
-            if (-not $reader.Read()) {
-                [System.Windows.Forms.MessageBox]::Show("Corrupt vault metadata.", "Error", "OK", "Error") | Out-Null
-                $reader.Close()
-                $txtMaster.Clear()
-                $loginForm.Dispose()
+    $masterPass = $null
+    try {
+        while ($true) {
+            $loginForm.DialogResult = [System.Windows.Forms.DialogResult]::None
+            $loginForm.Tag = $null
+            $res = $loginForm.ShowDialog()
+
+            if ($res -ne [System.Windows.Forms.DialogResult]::OK) {
                 return $false
             }
-            $salt = [byte[]]$reader["salt"]
-            $storedVer = [byte[]]$reader["verifier"]
-            $verIv = [byte[]]$reader["ver_iv"]
-            $reader.Close()
-            $candidateKey = Get-DerivedKey -Password $masterPass -Salt $salt
-            try {
-                $check = Unprotect-Secret -Cipher $storedVer -IV $verIv -Key $candidateKey
-                if ($check -eq "VAULT_OK") {
-                    $script:aesKey = $candidateKey
-                    if (-not (Test-Path $CertPath)) {
-                        $script:vaultCert = New-AndSaveEncryptedPfx -Password $masterPass -AesKey $script:aesKey -OutFile $CertPath
-                    }
-                    else {
-                        $script:vaultCert = Import-EncryptedBase64PfxFile -InFile $CertPath -Password $masterPass -AesKey $script:aesKey
-                    }
+
+            if ($loginForm.Tag -eq "WHFB_UNLOCKED") {
+                return $true
+            }
+
+            $masterPass = $txtMaster.Text
+            if ([string]::IsNullOrWhiteSpace($masterPass)) {
+                $masterPass = $null
+                [System.Windows.Forms.MessageBox]::Show("Password cannot be empty.", "Warning", "OK", "Warning") | Out-Null
+                $txtMaster.Focus()
+                continue
+            }
+
+            if ($localCreating) {
+                if ($masterPass -cne $txtConfirmMaster.Text) {
+                    $masterPass = $null
+                    [System.Windows.Forms.MessageBox]::Show("Master Passwords do not match. Please re-enter.", "Password Mismatch", "OK", "Warning") | Out-Null
                     $txtMaster.Clear()
                     $txtConfirmMaster.Clear()
-                    $loginForm.Dispose()
-                    return $true
+                    $txtMaster.Focus()
+                    continue
                 }
+
+                $salt = New-Object byte[] 16
+                $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+                $rng.GetBytes($salt)
+                $rng.Dispose()
+
+                $script:aesKey = Get-DerivedKey -Password $masterPass -Salt $salt
+                $script:vaultCert = New-AndSaveEncryptedPfx -Password $masterPass -AesKey $script:aesKey -OutFile $CertPath
+
+                if ($script:vaultMode -eq "File") {
+                    $script:vaultSalt = $salt
+                    $grpList = New-Object System.Collections.Generic.List[object]
+                    $grpList.Add([PSCustomObject]@{
+                            id         = 1
+                            parent_id  = $null
+                            name       = (Protect-FieldBox -PlainText "General" -Key $script:aesKey)
+                            sort_order = 1
+                        })
+                    $script:vaultStore = [PSCustomObject]@{
+                        nextGroupId = 2
+                        nextEntryId = 1
+                        groups      = $grpList
+                        entries     = (New-Object System.Collections.Generic.List[object])
+                    }
+                    Save-EncryptedVaultFile
+                }
+                else {
+                    $verEnc = Protect-Secret -PlainText "VAULT_OK" -Key $script:aesKey
+                    $cmd = $script:conn.CreateCommand()
+                    $cmd.CommandText = "INSERT INTO meta (id, salt, verifier, ver_iv) VALUES (1, @salt, @ver, @iv);"
+                    $cmd.Parameters.AddWithValue("@salt", $salt) | Out-Null
+                    $cmd.Parameters.AddWithValue("@ver", $verEnc.Cipher) | Out-Null
+                    $cmd.Parameters.AddWithValue("@iv", $verEnc.IV) | Out-Null
+                    $cmd.ExecuteNonQuery() | Out-Null
+                    $defGrpEnc = Protect-Secret -PlainText "General" -Key $script:aesKey
+                    $grpInitCmd = $script:conn.CreateCommand()
+                    $grpInitCmd.CommandText = "INSERT INTO groups (parent_id, name, name_iv) VALUES (NULL, @n, @niv);"
+                    $grpInitCmd.Parameters.AddWithValue("@n", $defGrpEnc.Cipher) | Out-Null
+                    $grpInitCmd.Parameters.AddWithValue("@niv", $defGrpEnc.IV) | Out-Null
+                    $grpInitCmd.ExecuteNonQuery() | Out-Null
+                }
+
+                if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
+                    Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutPath $script:WhfbKeyPath
+                }
+
+                return $true
             }
-            catch { }
-            [System.Windows.Forms.MessageBox]::Show("Incorrect Master Password.", "Access Denied", "OK", "Error") | Out-Null
-            $txtMaster.Clear()
-            $txtMaster.Focus()
+            else {
+                if ($script:vaultMode -eq "File") {
+                    if (Open-EncryptedVaultFile -TargetPath $VaultPath -Password $masterPass) {
+                        if (-not (Test-Path $CertPath)) {
+                            $script:vaultCert = New-AndSaveEncryptedPfx -Password $masterPass -AesKey $script:aesKey -OutFile $CertPath
+                        }
+                        else {
+                            $script:vaultCert = Import-EncryptedBase64PfxFile -InFile $CertPath -Password $masterPass -AesKey $script:aesKey
+                        }
+
+                        if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
+                            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutPath $script:WhfbKeyPath
+                        }
+
+                        return $true
+                    }
+                    $masterPass = $null
+                    [System.Windows.Forms.MessageBox]::Show("Incorrect Master Password or corrupted vault file.", "Access Denied", "OK", "Error") | Out-Null
+                    $txtMaster.Clear()
+                    $txtMaster.Focus()
+                    continue
+                }
+
+                $cmd = $script:conn.CreateCommand()
+                $cmd.CommandText = "SELECT salt, verifier, ver_iv FROM meta WHERE id = 1;"
+                $reader = $cmd.ExecuteReader()
+                if (-not $reader.Read()) {
+                    $reader.Close()
+                    [System.Windows.Forms.MessageBox]::Show("Corrupt vault metadata.", "Error", "OK", "Error") | Out-Null
+                    return $false
+                }
+                $salt = [byte[]]$reader["salt"]
+                $storedVer = [byte[]]$reader["verifier"]
+                $verIv = [byte[]]$reader["ver_iv"]
+                $reader.Close()
+
+                [byte[]]$candidateKey = Get-DerivedKey -Password $masterPass -Salt $salt
+                $keyAccepted = $false
+                try {
+                    $check = Unprotect-Secret -Cipher $storedVer -IV $verIv -Key $candidateKey
+                    if ($check -eq "VAULT_OK") {
+                        $script:aesKey = $candidateKey
+                        $keyAccepted = $true
+                        if (-not (Test-Path $CertPath)) {
+                            $script:vaultCert = New-AndSaveEncryptedPfx -Password $masterPass -AesKey $script:aesKey -OutFile $CertPath
+                        }
+                        else {
+                            $script:vaultCert = Import-EncryptedBase64PfxFile -InFile $CertPath -Password $masterPass -AesKey $script:aesKey
+                        }
+
+                        if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
+                            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $masterPass -OutPath $script:WhfbKeyPath
+                        }
+
+                        return $true
+                    }
+                }
+                catch { }
+                finally {
+                    if (-not $keyAccepted -and $null -ne $candidateKey) {
+                        [Array]::Clear($candidateKey, 0, $candidateKey.Length)
+                    }
+                }
+
+                $masterPass = $null
+                [System.Windows.Forms.MessageBox]::Show("Incorrect Master Password.", "Access Denied", "OK", "Error") | Out-Null
+                $txtMaster.Clear()
+                $txtMaster.Focus()
+            }
         }
+    }
+    finally {
+        $masterPass = $null
+        $txtMaster.Clear()
+        $txtConfirmMaster.Clear()
+        $loginForm.Dispose()
+        [System.GC]::Collect()
     }
 }
 $script:aesKey = $null
@@ -1748,6 +2229,7 @@ $miFileBackup = $mnuFile.DropDownItems.Add("Export Encrypted Backup...")
 $miFileRestore = $mnuFile.DropDownItems.Add("Restore Encrypted Backup...")
 $mnuFile.DropDownItems.Add("-") | Out-Null
 $miFileImportCsv = $mnuFile.DropDownItems.Add("Import from CSV (Chrome / Bitwarden / KeePass)...")
+$miFileImportXml = $mnuFile.DropDownItems.Add("Import from KeePass XML (.xml)...")
 $miFileExportCsv = $mnuFile.DropDownItems.Add("Export to CSV (Unencrypted)...")
 $mnuFile.DropDownItems.Add("-") | Out-Null
 $miFileTray = $mnuFile.DropDownItems.Add("Minimize to Tray & Lock (Ctrl+M)")
@@ -1799,7 +2281,13 @@ $mnuTools.DropDownItems.Add("-") | Out-Null
 $miToolMaster = $mnuTools.DropDownItems.Add("Change Master Password...")
 $miToolSettings = $mnuTools.DropDownItems.Add("Settings...")
 $mnuTools.DropDownItems.Add("-") | Out-Null
+$miToolConsole = $mnuTools.DropDownItems.Add("Show Console Window")
 $miToolTuneup = $mnuTools.DropDownItems.Add("Compact & Purge Vault (Tuneup)")
+
+$miToolConsole.Add_Click($toggleConsoleAction)
+$mnuTools.Add_DropDownOpening({
+        $miToolConsole.Text = (& $getConsoleMenuLabel)
+    })
 
 $mnuView = New-Object System.Windows.Forms.ToolStripMenuItem("View")
 $miViewExpired = New-Object System.Windows.Forms.ToolStripMenuItem("Filter: Old Passwords (>${PasswordExpiryDays}d)")
@@ -1863,10 +2351,28 @@ $searchBoxWrap.Controls.Add($lblSearchIcon)
 
 $txtSearch = New-Object System.Windows.Forms.TextBox
 $txtSearch.Location = New-Object System.Drawing.Point(56, 5)
-$txtSearch.Size = New-Object System.Drawing.Size(204, 20)
+$txtSearch.Size = New-Object System.Drawing.Size(184, 20)
 $txtSearch.BorderStyle = "None"
 $txtSearch.Font = $uiFont
 $searchBoxWrap.Controls.Add($txtSearch)
+
+$btnClearSearch = New-Object System.Windows.Forms.Button
+$btnClearSearch.Text = "×"
+$btnClearSearch.Font = New-Object System.Drawing.Font("Segoe UI", 11, [System.Drawing.FontStyle]::Bold)
+$btnClearSearch.Location = New-Object System.Drawing.Point(242, 3)
+$btnClearSearch.Size = New-Object System.Drawing.Size(24, 24)
+$btnClearSearch.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnClearSearch.FlatAppearance.BorderSize = 0
+$btnClearSearch.Cursor = [System.Windows.Forms.Cursors]::Hand
+$btnClearSearch.TabStop = $false
+$btnClearSearch.Visible = $false
+Set-RoundedRegion -Ctrl $btnClearSearch -Radius 6
+$btnClearSearch.Add_Click({
+        $txtSearch.Clear()
+        $txtSearch.Focus()
+        $statusLabel.Text = "Search filter cleared."
+    })
+$searchBoxWrap.Controls.Add($btnClearSearch)
 
 $addDropMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $addDropMenu.Font = $uiFont
@@ -2035,7 +2541,6 @@ $treeGroups.Add_DrawNode({
                 $g.DrawLine($dotPen, $vx, $e.Bounds.Top, $vx, $e.Bounds.Bottom)
             }
         }
-
         $indentX = 8 + ($node.Level * $step)
         $centerX = $indentX + 5
         $topY = if ($node.Level -eq 0 -and $null -eq $node.PrevNode) { $midY } else { $e.Bounds.Top }
@@ -2157,10 +2662,8 @@ $lblInspTotp.Add_Click({
         if ($null -ne $res) {
             [System.Windows.Forms.Clipboard]::SetText($res.Code)
             $lblInspTotp.Text = "2FA: $($res.Code)  (Copied!)"
-            $statusLabel.Text = "Copied 2FA code $($res.Code) (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied 2FA code $($res.Code)"
+            & $invokePostCopyMinimize
         }
     })
 $pnlCopyGroup = New-Object System.Windows.Forms.Panel
@@ -2250,7 +2753,7 @@ $grid.ReadOnly = $true
 $grid.AllowUserToAddRows = $false
 $grid.AllowUserToDeleteRows = $false
 $grid.SelectionMode = "FullRowSelect"
-$grid.MultiSelect = $false
+$grid.MultiSelect = $true
 $grid.RowHeadersVisible = $false
 $grid.AutoSizeColumnsMode = "Fill"
 $rightCard.Controls.Add($grid)
@@ -2284,7 +2787,9 @@ $grid.Add_CellMouseLeave({
 
 $gridMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $gridMenu.Font = $uiFont
+$miGridAdd = $gridMenu.Items.Add("New Entry... (Ctrl+N)")
 $miGridView = $gridMenu.Items.Add("Quick View (Space / F3)")
+$miGridAdd.Add_Click({ Show-EntryDialog -EntryId $null -DefaultGroupId $script:selectedGroupId })
 $miGridEdit = $gridMenu.Items.Add("Edit Entry (Ctrl+E)")
 $miGridPin = $gridMenu.Items.Add("Add / Remove Favorite (Ctrl+P)")
 $miGridDup = $gridMenu.Items.Add("Duplicate Entry (Ctrl+D)")
@@ -2300,6 +2805,189 @@ $miGridOpenUrl = $gridMenu.Items.Add("Open URL in Browser (Ctrl+Shift+U)")
 $miGridSep2 = $gridMenu.Items.Add("-")
 $miGridDelete = $gridMenu.Items.Add("Delete Entry")
 $grid.ContextMenuStrip = $gridMenu
+
+$getSelectedEntryIds = {
+    $ids = New-Object System.Collections.Generic.List[int]
+    foreach ($r in $grid.SelectedRows) {
+        if ($null -ne $r.Cells["ID"].Value) { [void]$ids.Add([int]$r.Cells["ID"].Value) }
+    }
+    return , $ids
+}
+
+$bulkPinAction = {
+    param([int]$PinState)
+    $ids = & $getSelectedEntryIds
+    if ($ids.Count -eq 0) { return }
+
+    if ($script:vaultMode -eq "File") {
+        foreach ($ent in $script:vaultStore.entries) {
+            if ($ids.Contains([int]$ent.id)) {
+                $ent.is_pinned = $PinState
+            }
+        }
+        Save-EncryptedVaultFile
+    }
+    else {
+        foreach ($eid in $ids) {
+            $c = $script:conn.CreateCommand()
+            $c.CommandText = "UPDATE entries SET is_pinned = @pin WHERE id = @id;"
+            $c.Parameters.AddWithValue("@pin", $PinState) | Out-Null
+            $c.Parameters.AddWithValue("@id", $eid) | Out-Null
+            $c.ExecuteNonQuery() | Out-Null
+        }
+    }
+
+    Update-Grid -Filter $txtSearch.Text
+    $statusLabel.Text = if ($PinState -eq 1) { "Added $($ids.Count) entries to Favorites." } else { "Removed $($ids.Count) entries from Favorites." }
+}
+
+$bulkMoveAction = {
+    $ids = & $getSelectedEntryIds
+    if ($ids.Count -eq 0) { return }
+    $t = Get-Theme
+    $mvDlg = New-Object System.Windows.Forms.Form
+    $mvDlg.Text = "Move $($ids.Count) Entries to Group"
+    $mvDlg.Size = "380,175"; $mvDlg.StartPosition = "CenterParent"; $mvDlg.FormBorderStyle = "FixedDialog"
+    $mvDlg.MaximizeBox = $false; $mvDlg.MinimizeBox = $false; $mvDlg.BackColor = $t.Bg; $mvDlg.ForeColor = $t.Text; $mvDlg.Font = $uiFont
+
+    $cmbDest = New-Object System.Windows.Forms.ComboBox
+    $cmbDest.Location = "18,24"; $cmbDest.Size = "328,25"; $cmbDest.DropDownStyle = "DropDownList"; $cmbDest.BackColor = $t.Surface; $cmbDest.ForeColor = $t.Text
+    [void]$cmbDest.Items.Add([PSCustomObject]@{ Id = $null; Label = "All Groups (Unassigned)" })
+    foreach ($gid in $script:groupNameMap.Keys) {
+        [void]$cmbDest.Items.Add([PSCustomObject]@{ Id = [int]$gid; Label = (Get-GroupFullPath -GroupId $gid) })
+    }
+    $cmbDest.DisplayMember = "Label"; $cmbDest.SelectedIndex = 0
+
+    $btnOk = New-Object System.Windows.Forms.Button; $btnOk.Text = "Move"; $btnOk.Location = "182,78"; $btnOk.Size = "78,30"; $btnOk.DialogResult = "OK"; Style-DialogButton -Btn $btnOk -Role "Primary"
+    $btnCan = New-Object System.Windows.Forms.Button; $btnCan.Text = "Cancel"; $btnCan.Location = "268,78"; $btnCan.Size = "78,30"; $btnCan.DialogResult = "Cancel"; Style-DialogButton -Btn $btnCan -Role "Default"
+    $mvDlg.Controls.AddRange(@($cmbDest, $btnOk, $btnCan)); $mvDlg.AcceptButton = $btnOk; $mvDlg.CancelButton = $btnCan
+
+    if ($mvDlg.ShowDialog() -eq "OK") {
+        $destId = $cmbDest.SelectedItem.Id
+        if ($script:vaultMode -eq "File") {
+            foreach ($ent in $script:vaultStore.entries) {
+                if ($ids.Contains([int]$ent.id)) { $ent.group_id = $destId; $ent.deleted_at = $null }
+            }
+            Save-EncryptedVaultFile
+        }
+        else {
+            $gidParam = if ($null -eq $destId) { [DBNull]::Value } else { [int]$destId }
+            foreach ($eid in $ids) {
+                $c = $script:conn.CreateCommand()
+                $c.CommandText = "UPDATE entries SET group_id = @gid, deleted_at = NULL WHERE id = @id;"
+                $c.Parameters.AddWithValue("@gid", $gidParam) | Out-Null
+                $c.Parameters.AddWithValue("@id", $eid) | Out-Null
+                $c.ExecuteNonQuery() | Out-Null
+            }
+        }
+        Update-Grid -Filter $txtSearch.Text
+        $statusLabel.Text = "Moved $($ids.Count) entries to '$(Get-GroupFullPath -GroupId $destId)'."
+    }
+    $mvDlg.Dispose()
+}
+
+$bulkDeleteAction = {
+    $ids = & $getSelectedEntryIds
+    if ($ids.Count -eq 0) { return }
+    $inTrash = ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3)
+    $msg = if ($inTrash) { "Permanently delete $($ids.Count) selected entries?" } else { "Move $($ids.Count) selected entries to Recycle Bin?" }
+    if ([System.Windows.Forms.MessageBox]::Show($msg, "Confirm Bulk Delete", "YesNo", "Warning") -ne "Yes") { return }
+
+    foreach ($eid in $ids) {
+        if ($inTrash) {
+            & $permanentlyDeleteEntryById $eid
+        }
+        elseif ($script:vaultMode -eq "File") {
+            $ent = $script:vaultStore.entries | Where-Object { [int]$PSItem.id -eq $eid } | Select-Object -First 1
+            if ($null -ne $ent) { $ent.deleted_at = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss") }
+        }
+        else {
+            $c = $script:conn.CreateCommand()
+            $c.CommandText = "UPDATE entries SET deleted_at = CURRENT_TIMESTAMP WHERE id = @id;"
+            $c.Parameters.AddWithValue("@id", $eid) | Out-Null
+            $c.ExecuteNonQuery() | Out-Null
+        }
+    }
+    if (-not $inTrash -and $script:vaultMode -eq "File") { Save-EncryptedVaultFile }
+    Update-Grid -Filter $txtSearch.Text
+    $statusLabel.Text = if ($inTrash) { "Permanently deleted $($ids.Count) entries." } else { "Moved $($ids.Count) entries to Recycle Bin." }
+}
+
+$bulkRestoreAction = {
+    $ids = & $getSelectedEntryIds
+    if ($ids.Count -eq 0) { return }
+
+    if ($script:vaultMode -eq "File") {
+        foreach ($ent in $script:vaultStore.entries) {
+            if ($ids.Contains([int]$ent.id)) {
+                $ent.deleted_at = $null
+            }
+        }
+        Save-EncryptedVaultFile
+    }
+    else {
+        foreach ($eid in $ids) {
+            $c = $script:conn.CreateCommand()
+            $c.CommandText = "UPDATE entries SET deleted_at = NULL WHERE id = @id;"
+            $c.Parameters.AddWithValue("@id", $eid) | Out-Null
+            $c.ExecuteNonQuery() | Out-Null
+        }
+    }
+
+    Update-Grid -Filter $txtSearch.Text
+    $statusLabel.Text = "Restored $($ids.Count) entries from Recycle Bin."
+}
+
+$miGridBulkRestore = $gridMenu.Items.Add("Bulk Restore Selected")
+$miGridBulkRestore.Add_Click($bulkRestoreAction)
+
+
+$miGridBulkStar   = $gridMenu.Items.Add("Add Selected to Favorites")
+$miGridBulkUnstar = $gridMenu.Items.Add("Remove Selected from Favorites")
+$miGridBulkMove   = $gridMenu.Items.Add("Bulk Move to Group...")
+$miGridBulkDel    = $gridMenu.Items.Add("Bulk Delete Selected")
+
+$miGridBulkStar.Add_Click({ & $bulkPinAction 1 })
+$miGridBulkUnstar.Add_Click({ & $bulkPinAction 0 })
+$miGridBulkMove.Add_Click($bulkMoveAction)
+$miGridBulkDel.Add_Click($bulkDeleteAction)
+$mnuCols = New-Object System.Windows.Forms.ToolStripMenuItem("Columns")
+foreach ($colName in @("Group", "Username", "URL", "2FA", "Age", "Notes", "Updated")) {
+    $miCol = New-Object System.Windows.Forms.ToolStripMenuItem($colName)
+    $miCol.Checked = (-not $script:hiddenGridCols.Contains($colName))
+    $miCol.CheckOnClick = $true
+    $miCol.Tag = $colName
+    $miCol.Add_Click({
+            param($s, $e)
+            $cn = [string]$s.Tag
+            if ($s.Checked) {
+                [void]$script:hiddenGridCols.Remove($cn)
+            }
+            else {
+                [void]$script:hiddenGridCols.Add($cn)
+            }
+            if ($grid.Columns[$cn]) { $grid.Columns[$cn].Visible = $s.Checked }
+            Save-AppConfig
+        })
+    [void]$mnuCols.DropDownItems.Add($miCol)
+}
+
+$mnuCols.DropDownItems.Add("-") | Out-Null
+$miResetCols = $mnuCols.DropDownItems.Add("Reset to Default")
+$miResetCols.Add_Click({
+        $script:hiddenGridCols.Clear()
+        foreach ($item in $mnuCols.DropDownItems) {
+            if ($item -is [System.Windows.Forms.ToolStripMenuItem] -and $null -ne $item.Tag) {
+                $item.Checked = $true
+            }
+        }
+        Save-AppConfig
+        Update-Grid -Filter $txtSearch.Text
+        $statusLabel.Text = "Reset grid columns to default."
+    })
+
+[void]$mnuView.DropDownItems.Add($mnuCols)
+
 
 $statusStrip = New-Object System.Windows.Forms.StatusStrip
 $statusStrip.Font = $uiSmallFont
@@ -2417,6 +3105,9 @@ function Apply-AppTheme {
     $lblSearchIcon.ForeColor = $t.Muted
     $txtSearch.BackColor = $t.Bg
     $txtSearch.ForeColor = $t.Text
+	$btnClearSearch.BackColor = $t.Bg
+    $btnClearSearch.ForeColor = $t.Muted
+	$btnClearSearch.FlatAppearance.MouseOverBackColor = $t.Hover
     $treeGroups.BackColor = $t.Surface
     $treeGroups.ForeColor = $t.Text
     $treeGroups.LineColor = if ($script:isDarkTheme) { [System.Drawing.Color]::FromArgb(148, 163, 184) } else { [System.Drawing.Color]::FromArgb(100, 116, 139) }
@@ -2459,13 +3150,51 @@ function Apply-AppTheme {
     $topBar.Invalidate()
 }
 Apply-AppTheme
+$script:clipRemainingSecs = 0
+$script:clipBaseStatus = ""
+
+$script:lastCopiedSecret = $null
+
+function Set-VaultClipboard {
+    param(
+        [Parameter(Mandatory)] [string]$SecretText,
+        [Parameter(Mandatory)] [string]$MessagePrefix
+    )
+    if ([string]::IsNullOrEmpty($SecretText)) { return }
+    [System.Windows.Forms.Clipboard]::SetText($SecretText)
+    $script:lastCopiedSecret = $SecretText
+    Start-ClipboardCountdown -MessagePrefix $MessagePrefix
+}
+
+
 $clipTimer = New-Object System.Windows.Forms.Timer
-$clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
+$clipTimer.Interval = 1000
 $clipTimer.Add_Tick({
-        [System.Windows.Forms.Clipboard]::Clear()
-        $statusLabel.Text = "Clipboard cleared automatically."
-        $clipTimer.Stop()
+        $script:clipRemainingSecs--
+        if ($script:clipRemainingSecs -le 0) {
+            $clipTimer.Stop()
+            try {
+                if ($null -ne $script:lastCopiedSecret -and [System.Windows.Forms.Clipboard]::ContainsText() -and ([System.Windows.Forms.Clipboard]::GetText() -ceq $script:lastCopiedSecret)) {
+                    [System.Windows.Forms.Clipboard]::Clear()
+                }
+            }
+            catch { }
+            $script:lastCopiedSecret = $null
+            $statusLabel.Text = "Clipboard cleared automatically."
+        }
+        else {
+            $statusLabel.Text = "$($script:clipBaseStatus) (clears in $($script:clipRemainingSecs)s)..."
+        }
     })
+
+function Start-ClipboardCountdown {
+    param([string]$MessagePrefix)
+    $script:clipRemainingSecs = [Math]::Max(1, $ClipboardSecs)
+    $script:clipBaseStatus = $MessagePrefix
+    $statusLabel.Text = "$($script:clipBaseStatus) (clears in $($script:clipRemainingSecs)s)..."
+    $clipTimer.Stop()
+    $clipTimer.Start()
+}
 
 $lockVaultAction = {
     if ($script:isLocking -or $null -eq $script:aesKey) { return }
@@ -2503,6 +3232,7 @@ $lockVaultAction = {
         $script:forceExit = $true
         $mainForm.Close()
     }
+	$script:lastCopiedSecret = $null
     $script:isLocking = $false
 }
 
@@ -2796,7 +3526,6 @@ function Move-GroupToTarget {
                     })
             }
             $r.Close()
-
             $ordered = @($siblings | Sort-Object -Property @{ Expression = "SortOrder"; Ascending = $true }, @{ Expression = "Name"; Ascending = $true })
             $finalList = New-Object System.Collections.Generic.List[PSCustomObject]
             $draggedItem = $null
@@ -3177,11 +3906,11 @@ function Update-Grid {
             if (-not ($isReused -or $isWeak)) { continue }
         }
         if (-not $isSearching -or
-            $item.Title -like "$Filter" -or
-            $item.User -like "$Filter" -or
-            $item.URL -like "$Filter" -or
-            $item.Notes -like "$Filter" -or
-            $item.Group -like "$Filter") {
+            $item.Title -like "*$Filter*" -or
+            $item.User -like "*$Filter*" -or
+            $item.URL -like "*$Filter*" -or
+            $item.Notes -like "*$Filter*" -or
+            $item.Group -like "*$Filter*") {
             $rows += $item
         }
     }
@@ -3228,11 +3957,13 @@ function Update-Grid {
             $row.Cells["Pin"].Style.ForeColor = $t.AccentText
         }
         $ageText = [string]$row.Cells["Age"].Value
-        if ($ageText -like "(Old)") {
+        if ($ageText -like "*(Old)*") {
             $row.Cells["Age"].Style.ForeColor = [System.Drawing.Color]::Crimson
             $row.Cells["Age"].Style.BackColor = [System.Drawing.Color]::FromArgb(255, 240, 240)
         }
     }
+	
+	foreach ($hc in $script:hiddenGridCols) { if ($grid.Columns[$hc]) { $grid.Columns[$hc].Visible = $false } }
 }
 
 function Show-PasswordHistoryDialog {
@@ -3335,10 +4066,7 @@ function Show-PasswordHistoryDialog {
             if ($lv.SelectedItems.Count -eq 0) { return }
             $chosenPass = [string]$lv.SelectedItems[0].Tag
             [System.Windows.Forms.Clipboard]::SetText($chosenPass)
-            $statusLabel.Text = "Copied historical password for '$EntryTitle' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied historical password for '$EntryTitle'"
         })
 
     $btnRestoreOld.Add_Click({
@@ -3349,34 +4077,71 @@ function Show-PasswordHistoryDialog {
 
     $histForm.Controls.AddRange(@($lvWrap, $btnCopyOld, $btnRestoreOld, $btnCloseHist))
     $histForm.CancelButton = $btnCloseHist
-    [void]$histForm.ShowDialog()
-    $histForm.Dispose()
+    $histForm.Add_FormClosing({
+            foreach ($li in $lv.Items) {
+                $li.Tag = $null
+                if ($li.SubItems.Count -gt 1) { $li.SubItems[1].Text = "" }
+            }
+            $lv.Items.Clear()
+        })
+    try {
+        [void]$histForm.ShowDialog()
+    }
+    finally {
+        $histForm.Dispose()
+        [System.GC]::Collect()
+    }
 }
+
+$script:dragEntryIds = @()
 
 $grid.Add_MouseDown({
         param($sender, $e)
         $script:lastActivity = [DateTime]::UtcNow
+        $hit = $grid.HitTest($e.X, $e.Y)
+
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
+            if ($hit.RowIndex -ge 0) {
+                $clickedRow = $grid.Rows.Item($hit.RowIndex)
+                if (-not $clickedRow.Selected) {
+                    $grid.ClearSelection()
+                    $clickedRow.Selected = $true
+                    $grid.CurrentCell = $clickedRow.Cells["Title"]
+                }
+            }
+            else {
+                $grid.ClearSelection()
+            }
+            return
+        }
+
         if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
-            $hit = $grid.HitTest($e.X, $e.Y)
             if ($hit.RowIndex -ge 0) {
                 $script:dragStartPoint = New-Object System.Drawing.Point($e.X, $e.Y)
-                $script:dragEntryId = [int]$grid.Rows.Item($hit.RowIndex).Cells["ID"].Value
+                $clickedRow = $grid.Rows.Item($hit.RowIndex)
+                if ($clickedRow.Selected -and $grid.SelectedRows.Count -gt 1) {
+                    $script:dragEntryIds = @(& $getSelectedEntryIds)
+                }
+                else {
+                    $script:dragEntryIds = @([int]$clickedRow.Cells["ID"].Value)
+                }
             }
             else {
                 $script:dragStartPoint = [System.Drawing.Point]::Empty
-                $script:dragEntryId = $null
+                $script:dragEntryIds = @()
             }
         }
     })
+
 $grid.Add_MouseMove({
         param($sender, $e)
-        if (($e.Button -band [System.Windows.Forms.MouseButtons]::Left) -eq [System.Windows.Forms.MouseButtons]::Left -and $null -ne $script:dragEntryId) {
+        if (($e.Button -band [System.Windows.Forms.MouseButtons]::Left) -eq [System.Windows.Forms.MouseButtons]::Left -and $script:dragEntryIds.Count -gt 0) {
             $dx = [Math]::Abs($e.X - $script:dragStartPoint.X)
             $dy = [Math]::Abs($e.Y - $script:dragStartPoint.Y)
             if ($dx -ge 6 -or $dy -ge 6) {
-                $entryToMove = $script:dragEntryId
-                $script:dragEntryId = $null
-                [void]$grid.DoDragDrop([string]$entryToMove, [System.Windows.Forms.DragDropEffects]::Move)
+                $payload = "ENTRIES:" + ($script:dragEntryIds -join ",")
+                $script:dragEntryIds = @()
+                [void]$grid.DoDragDrop($payload, [System.Windows.Forms.DragDropEffects]::Move)
             }
         }
     })
@@ -3431,11 +4196,44 @@ $treeGroups.Add_DragOver({
             return
         }
 
+        $dragCount = if ($rawData.StartsWith("ENTRIES:")) {
+            @($rawData.Substring(8) -split ',' | Where-Object { -not [string]::IsNullOrWhiteSpace($PSItem) }).Count
+        }
+        else {
+            1
+        }
+        $itemLabel = if ($dragCount -eq 1) { "1 entry" } else { "$dragCount entries" }
+
+        if ($null -eq $targetNode) {
+            $e.Effect = [System.Windows.Forms.DragDropEffects]::None
+            $statusLabel.Text = "Drag $itemLabel onto a group, Favorites, or Recycle Bin..."
+            return
+        }
+
+        $tId = if ($null -eq $targetNode.Tag) { 0 } else { [int]$targetNode.Tag }
+        if ($tId -lt 0 -and $tId -notin @(-2, -3, -8)) {
+            $e.Effect = [System.Windows.Forms.DragDropEffects]::None
+            $statusLabel.Text = "Cannot drop $itemLabel onto '$($targetNode.Text)'."
+            return
+        }
+
         $e.Effect = [System.Windows.Forms.DragDropEffects]::Move
-        if ($null -ne $targetNode) {
-            $treeGroups.SelectedNode = $targetNode
+        $treeGroups.SelectedNode = $targetNode
+
+        if ($tId -eq -2) {
+            $statusLabel.Text = "Drop to add $itemLabel to ★ Favorites."
+        }
+        elseif ($tId -eq -3) {
+            $statusLabel.Text = "Drop to move $itemLabel to 🗑 Recycle Bin."
+        }
+        elseif ($tId -eq -8) {
+            $statusLabel.Text = "Drop to unassign $itemLabel to 📂 Unassigned."
+        }
+        else {
+            $statusLabel.Text = "Drop to move $itemLabel to '$($targetNode.Text)'."
         }
     })
+
 $treeGroups.Add_DragDrop({
         param($sender, $e)
         if (-not $e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::Text)) { return }
@@ -3453,42 +4251,50 @@ $treeGroups.Add_DragDrop({
             return
         }
 
-        $movedEntryId = 0
-        if (-not [int]::TryParse($rawData, [ref]$movedEntryId)) { return }
+        $movedIds = New-Object System.Collections.Generic.List[int]
+        $idTokens = if ($rawData.StartsWith("ENTRIES:")) { $rawData.Substring(8) -split ',' } else { @($rawData) }
+        foreach ($tok in $idTokens) {
+            $parsedId = 0
+            if ([int]::TryParse($tok, [ref]$parsedId)) { [void]$movedIds.Add($parsedId) }
+        }
+        if ($movedIds.Count -eq 0) { return }
+
         $targetGroupId = $targetNode.Tag
+        $countLabel = if ($movedIds.Count -eq 1) { "entry #$($movedIds[0])" } else { "$($movedIds.Count) entries" }
 
         if ($script:vaultMode -eq "File") {
-            $entObj = $script:vaultStore.entries | Where-Object { [int]$PSItem.id -eq $movedEntryId } | Select-Object -First 1
-            if ($null -eq $entObj) { return }
             $nowIso = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss")
 
             if ($null -ne $targetGroupId) {
                 $tId = [int]$targetGroupId
                 if ($tId -eq -2) {
-                    $entObj.is_pinned = 1
-                    $entObj.deleted_at = $null
+                    foreach ($entObj in $script:vaultStore.entries) {
+                        if ($movedIds.Contains([int]$entObj.id)) { $entObj.is_pinned = 1; $entObj.deleted_at = $null }
+                    }
                     Save-EncryptedVaultFile
                     $script:selectedGroupId = -2
                     Update-Grid -Filter $txtSearch.Text
-                    $statusLabel.Text = "Added entry #$movedEntryId to Favorites."
+                    $statusLabel.Text = "Added $countLabel to Favorites."
                     return
                 }
                 if ($tId -eq -3) {
-                    $entObj.deleted_at = $nowIso
+                    foreach ($entObj in $script:vaultStore.entries) {
+                        if ($movedIds.Contains([int]$entObj.id)) { $entObj.deleted_at = $nowIso }
+                    }
                     Save-EncryptedVaultFile
                     $script:selectedGroupId = -3
                     Update-Grid -Filter $txtSearch.Text
-                    $statusLabel.Text = "Moved entry #$movedEntryId to Recycle Bin."
+                    $statusLabel.Text = "Moved $countLabel to Recycle Bin."
                     return
                 }
                 if ($tId -eq -8) {
-                    $entObj.group_id = $null
-                    $entObj.deleted_at = $null
-                    $entObj.updated_at = $nowIso
+                    foreach ($entObj in $script:vaultStore.entries) {
+                        if ($movedIds.Contains([int]$entObj.id)) { $entObj.group_id = $null; $entObj.deleted_at = $null; $entObj.updated_at = $nowIso }
+                    }
                     Save-EncryptedVaultFile
                     $script:selectedGroupId = -8
                     Update-Grid -Filter $txtSearch.Text
-                    $statusLabel.Text = "Moved entry #$movedEntryId to '📂 Unassigned'."
+                    $statusLabel.Text = "Moved $countLabel to '📂 Unassigned'."
                     return
                 }
                 if ($tId -lt 0) {
@@ -3497,47 +4303,57 @@ $treeGroups.Add_DragDrop({
                 }
             }
 
-            $entObj.group_id = if ($null -eq $targetGroupId) { $null } else { [int]$targetGroupId }
-            $entObj.deleted_at = $null
-            $entObj.updated_at = $nowIso
+            $destGid = if ($null -eq $targetGroupId) { $null } else { [int]$targetGroupId }
+            foreach ($entObj in $script:vaultStore.entries) {
+                if ($movedIds.Contains([int]$entObj.id)) {
+                    $entObj.group_id = $destGid
+                    $entObj.deleted_at = $null
+                    $entObj.updated_at = $nowIso
+                }
+            }
             Save-EncryptedVaultFile
             $script:selectedGroupId = $targetGroupId
             Update-Grid -Filter $txtSearch.Text
-            $destName = Get-GroupFullPath -GroupId $targetGroupId
-            $statusLabel.Text = "Moved entry #$movedEntryId to '$destName'."
+            $statusLabel.Text = "Moved $countLabel to '$(Get-GroupFullPath -GroupId $targetGroupId)'."
             return
         }
 
         if ($null -ne $targetGroupId) {
             $tId = [int]$targetGroupId
             if ($tId -eq -2) {
-                $pCmd = $script:conn.CreateCommand()
-                $pCmd.CommandText = "UPDATE entries SET is_pinned = 1, deleted_at = NULL WHERE id = @id;"
-                $pCmd.Parameters.AddWithValue("@id", $movedEntryId) | Out-Null
-                $pCmd.ExecuteNonQuery() | Out-Null
+                foreach ($eid in $movedIds) {
+                    $pCmd = $script:conn.CreateCommand()
+                    $pCmd.CommandText = "UPDATE entries SET is_pinned = 1, deleted_at = NULL WHERE id = @id;"
+                    $pCmd.Parameters.AddWithValue("@id", $eid) | Out-Null
+                    $pCmd.ExecuteNonQuery() | Out-Null
+                }
                 $script:selectedGroupId = -2
                 Update-Grid -Filter $txtSearch.Text
-                $statusLabel.Text = "Added entry #$movedEntryId to Favorites."
+                $statusLabel.Text = "Added $countLabel to Favorites."
                 return
             }
             if ($tId -eq -3) {
-                $tCmd = $script:conn.CreateCommand()
-                $tCmd.CommandText = "UPDATE entries SET deleted_at = CURRENT_TIMESTAMP WHERE id = @id;"
-                $tCmd.Parameters.AddWithValue("@id", $movedEntryId) | Out-Null
-                $tCmd.ExecuteNonQuery() | Out-Null
+                foreach ($eid in $movedIds) {
+                    $tCmd = $script:conn.CreateCommand()
+                    $tCmd.CommandText = "UPDATE entries SET deleted_at = CURRENT_TIMESTAMP WHERE id = @id;"
+                    $tCmd.Parameters.AddWithValue("@id", $eid) | Out-Null
+                    $tCmd.ExecuteNonQuery() | Out-Null
+                }
                 $script:selectedGroupId = -3
                 Update-Grid -Filter $txtSearch.Text
-                $statusLabel.Text = "Moved entry #$movedEntryId to Recycle Bin."
+                $statusLabel.Text = "Moved $countLabel to Recycle Bin."
                 return
             }
             if ($tId -eq -8) {
-                $uCmd = $script:conn.CreateCommand()
-                $uCmd.CommandText = "UPDATE entries SET group_id = NULL, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = @id;"
-                $uCmd.Parameters.AddWithValue("@id", $movedEntryId) | Out-Null
-                $uCmd.ExecuteNonQuery() | Out-Null
+                foreach ($eid in $movedIds) {
+                    $uCmd = $script:conn.CreateCommand()
+                    $uCmd.CommandText = "UPDATE entries SET group_id = NULL, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = @id;"
+                    $uCmd.Parameters.AddWithValue("@id", $eid) | Out-Null
+                    $uCmd.ExecuteNonQuery() | Out-Null
+                }
                 $script:selectedGroupId = -8
                 Update-Grid -Filter $txtSearch.Text
-                $statusLabel.Text = "Moved entry #$movedEntryId to '📂 Unassigned'."
+                $statusLabel.Text = "Moved $countLabel to '📂 Unassigned'."
                 return
             }
             if ($tId -lt 0) {
@@ -3545,16 +4361,18 @@ $treeGroups.Add_DragDrop({
                 return
             }
         }
+
         $gidParam = if ($null -eq $targetGroupId) { [DBNull]::Value } else { [int]$targetGroupId }
-        $uCmd = $script:conn.CreateCommand()
-        $uCmd.CommandText = "UPDATE entries SET group_id = @gid, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = @id;"
-        $uCmd.Parameters.AddWithValue("@gid", $gidParam) | Out-Null
-        $uCmd.Parameters.AddWithValue("@id", $movedEntryId) | Out-Null
-        $uCmd.ExecuteNonQuery() | Out-Null
+        foreach ($eid in $movedIds) {
+            $uCmd = $script:conn.CreateCommand()
+            $uCmd.CommandText = "UPDATE entries SET group_id = @gid, deleted_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = @id;"
+            $uCmd.Parameters.AddWithValue("@gid", $gidParam) | Out-Null
+            $uCmd.Parameters.AddWithValue("@id", $eid) | Out-Null
+            $uCmd.ExecuteNonQuery() | Out-Null
+        }
         $script:selectedGroupId = $targetGroupId
         Update-Grid -Filter $txtSearch.Text
-        $destName = Get-GroupFullPath -GroupId $targetGroupId
-        $statusLabel.Text = "Moved entry #$movedEntryId to '$destName'."
+        $statusLabel.Text = "Moved $countLabel to '$(Get-GroupFullPath -GroupId $targetGroupId)'."
     })
 
 function Format-ByteSize {
@@ -3602,6 +4420,8 @@ function Show-AttachmentPreviewDialog {
 
     $memStream = $null
     $imgObj = $null
+    $picBox = $null
+    $txtPrev = $null
 
     if ($isImage) {
         try {
@@ -3648,10 +4468,7 @@ function Show-AttachmentPreviewDialog {
         $btnCopyPrev.Add_Click({
                 if (-not [string]::IsNullOrEmpty($txtPrev.Text)) {
                     [System.Windows.Forms.Clipboard]::SetText($txtPrev.Text)
-                    $statusLabel.Text = "Copied text from '$FileName' (clears in ${ClipboardSecs}s)..."
-                    $clipTimer.Stop()
-                    $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                    $clipTimer.Start()
+                    Start-ClipboardCountdown -MessagePrefix "Copied text from '$FileName'"
                 }
             })
         $prevForm.Controls.Add($btnCopyPrev)
@@ -3667,7 +4484,7 @@ function Show-AttachmentPreviewDialog {
             $sfd = New-Object System.Windows.Forms.SaveFileDialog
             $sfd.Title = "Save Attachment"
             $sfd.FileName = $FileName
-            $sfd.Filter = "All Files (.)|."
+            $sfd.Filter = "All Files (*.*)|*.*"
             if ($sfd.ShowDialog() -eq "OK") {
                 [System.IO.File]::WriteAllBytes($sfd.FileName, $FileBytes)
                 $statusLabel.Text = "Saved attachment '$FileName'."
@@ -3683,11 +4500,28 @@ function Show-AttachmentPreviewDialog {
     $prevForm.Controls.AddRange(@($btnSavePrev, $btnClosePrev))
     $prevForm.CancelButton = $btnClosePrev
     $prevForm.Add_FormClosing({
-            if ($imgObj) { $imgObj.Dispose() }
-            if ($memStream) { $memStream.Dispose() }
+            if ($null -ne $txtPrev) {
+                $txtPrev.Clear()
+            }
+            if ($null -ne $picBox) {
+                $picBox.Image = $null
+            }
+            if ($null -ne $imgObj) {
+                $imgObj.Dispose()
+                $imgObj = $null
+            }
+            if ($null -ne $memStream) {
+                $memStream.Dispose()
+                $memStream = $null
+            }
         })
-    [void]$prevForm.ShowDialog()
-    $prevForm.Dispose()
+    try {
+        [void]$prevForm.ShowDialog()
+    }
+    finally {
+        $prevForm.Dispose()
+        [System.GC]::Collect()
+    }
 }
 function Show-FieldPairDialog {
     param(
@@ -3777,18 +4611,20 @@ function Show-FieldPairDialog {
         }
         return $true
     }
-
-    if ($fDlg.ShowDialog() -eq "OK") {
-        $resObj = [PSCustomObject]@{
-            Name  = $txtFn.Text.Trim()
-            Value = $txtFv.Text
+    try {
+        if ($fDlg.ShowDialog() -eq "OK") {
+            return [PSCustomObject]@{
+                Name  = $txtFn.Text.Trim()
+                Value = $txtFv.Text
+            }
         }
-        $fDlg.Dispose()
-        return $resObj
+        return $null
     }
-
-    $fDlg.Dispose()
-    return $null
+    finally {
+        $txtFn.Clear()
+        $txtFv.Clear()
+        $fDlg.Dispose()
+    }
 }
 
 function Show-EntryDialog {
@@ -3925,8 +4761,6 @@ function Show-EntryDialog {
     [void]$entryTabs.TabPages.Add($tabMain)
     [void]$entryTabs.TabPages.Add($tabExtra)
     $dlg.Controls.Add($entryTabs)
-
-    # --- TAB 1: GENERAL ---
     $lblG = New-Object System.Windows.Forms.Label; $lblG.Text = "Group:"; $lblG.Location = "10,14"; $lblG.Size = "78,20"; $lblG.ForeColor = $t.Muted
     $cmbG = New-Object System.Windows.Forms.ComboBox
     $cmbG.Location = "92,11"; $cmbG.Size = "390,25"; $cmbG.DropDownStyle = "DropDownList"; $cmbG.FlatStyle = "Flat"; $cmbG.BackColor = $t.Surface; $cmbG.ForeColor = $t.Text
@@ -3960,13 +4794,11 @@ function Show-EntryDialog {
     $btnShow = New-Object System.Windows.Forms.Button; $btnShow.Text = "Show"; $btnShow.Location = "348,106"; $btnShow.Size = "54,26"
     Style-DialogButton -Btn $btnShow -Role "Default"
     $btnShow.Add_Click({
-            $txtP.UseSystemPasswordChar = -not $txtP.UseSystemPasswordChar
-            $btnShow.Text = if ($txtP.UseSystemPasswordChar) { "Show" } else { "Hide" }
-        })
-
-    $btnGen = New-Object System.Windows.Forms.Button; $btnGen.Text = "Generate"; $btnGen.Location = "407,106"; $btnGen.Size = "75,26"
-    Style-DialogButton -Btn $btnGen -Role "Subtle"
-
+		$txtP.UseSystemPasswordChar = -not $txtP.UseSystemPasswordChar
+		$btnShow.Text = if ($txtP.UseSystemPasswordChar) { "Show" } else { "Hide" }
+	})
+	$btnGen = New-Object System.Windows.Forms.Button; $btnGen.Text = "Generate"; $btnGen.Location = "407,106"; $btnGen.Size = "75,26"
+	Style-DialogButton -Btn $btnGen -Role "Subtle"
     $lblStrengthTitle = New-Object System.Windows.Forms.Label; $lblStrengthTitle.Text = "Strength:"; $lblStrengthTitle.Location = "10,137"; $lblStrengthTitle.Size = "78,18"; $lblStrengthTitle.ForeColor = $t.Muted
     $pnlStrengthBg = New-Object System.Windows.Forms.Panel; $pnlStrengthBg.Location = "92,140"; $pnlStrengthBg.Size = "250,10"; $pnlStrengthBg.BackColor = $t.Border
     Set-RoundedRegion -Ctrl $pnlStrengthBg -Radius 5
@@ -4031,22 +4863,189 @@ function Show-EntryDialog {
     $lblUrl = New-Object System.Windows.Forms.Label; $lblUrl.Text = "URL:"; $lblUrl.Location = "10,222"; $lblUrl.Size = "78,20"; $lblUrl.ForeColor = $t.Muted
     $txtUrl = New-Object System.Windows.Forms.TextBox; $txtUrl.Location = "92,219"; $txtUrl.Size = "390,24"; $txtUrl.Text = $initUrl; $txtUrl.BorderStyle = "FixedSingle"; $txtUrl.BackColor = $t.Surface; $txtUrl.ForeColor = $t.Text
     $lblTotp = New-Object System.Windows.Forms.Label; $lblTotp.Text = "2FA Secret:"; $lblTotp.Location = "10,254"; $lblTotp.Size = "78,20"; $lblTotp.ForeColor = $t.Muted
-    $txtTotp = New-Object System.Windows.Forms.TextBox; $txtTotp.Location = "92,251"; $txtTotp.Size = "330,24"; $txtTotp.Text = $initTotp; $txtTotp.BorderStyle = "FixedSingle"; $txtTotp.BackColor = $t.Surface; $txtTotp.ForeColor = $t.Text
+    $txtTotp = New-Object System.Windows.Forms.TextBox; $txtTotp.Location = "92,251"; $txtTotp.Size = "224,24"; $txtTotp.Text = $initTotp; $txtTotp.BorderStyle = "FixedSingle"; $txtTotp.BackColor = $t.Surface; $txtTotp.ForeColor = $t.Text
     $txtTotp.UseSystemPasswordChar = $true
+
+    $btnScanTotp = New-Object System.Windows.Forms.Button; $btnScanTotp.Text = "Scan"; $btnScanTotp.Location = "322,250"; $btnScanTotp.Size = "50,26"
+    Style-DialogButton -Btn $btnScanTotp -Role "Subtle"
+    $btnScanTotp.Add_Click({
+            $dlg.Hide()
+            Start-Sleep -Milliseconds 200
+            try {
+                $captured = [MiniPass.ScreenCaptureOverlay]::CaptureRegion()
+                if ($null -ne $captured) {
+                    $decoded = [MiniPass.PureQrDecoder]::Decode($captured)
+                    $captured.Dispose()
+                    if ([string]::IsNullOrWhiteSpace($decoded)) {
+                        [System.Windows.Forms.MessageBox]::Show("QR Decode Failed:`n$([MiniPass.PureQrDecoder]::LastError)", "Scan QR", "OK", "Warning") | Out-Null
+                    }
+                    else {
+                        $txtTotp.Text = $decoded
+                    }
+                }
+            }
+            finally {
+                $dlg.Show()
+                $dlg.Activate()
+            }
+        })
+
+    $btnQrTotp = New-Object System.Windows.Forms.Button; $btnQrTotp.Text = "QR"; $btnQrTotp.Location = "378,250"; $btnQrTotp.Size = "44,26"
+    Style-DialogButton -Btn $btnQrTotp -Role "Subtle"
+    $btnQrTotp.Add_Click({
+            if ([string]::IsNullOrWhiteSpace($txtTotp.Text)) {
+                [System.Windows.Forms.MessageBox]::Show("Enter a 2FA secret or otpauth:// URI first.", "No 2FA Secret", "OK", "Information") | Out-Null
+                return
+            }
+            Show-TotpQrDialog -Title $txtT.Text.Trim() -Account $txtU.Text.Trim() -RawSecret $txtTotp.Text
+        })
+
     $btnShowTotp = New-Object System.Windows.Forms.Button; $btnShowTotp.Text = "Show"; $btnShowTotp.Location = "428,250"; $btnShowTotp.Size = "54,26"
     Style-DialogButton -Btn $btnShowTotp -Role "Default"
     $btnShowTotp.Add_Click({
             $txtTotp.UseSystemPasswordChar = -not $txtTotp.UseSystemPasswordChar
             $btnShowTotp.Text = if ($txtTotp.UseSystemPasswordChar) { "Show" } else { "Hide" }
         })
+	$txtTotp.AllowDrop = $true
+    $tabMain.AllowDrop = $true
+
+        $qrDragEnter = {
+        param($sender, $e)
+        $formats = $e.Data.GetFormats()
+        if ($formats -contains "FileDrop" -or
+            $formats -contains "Bitmap" -or
+            $formats -contains "DeviceIndependentBitmap" -or
+            $formats -contains "HTML Format" -or
+            $formats -contains "UniformResourceLocatorW" -or
+            $formats -contains "UniformResourceLocator" -or
+            $formats -contains "Text") {
+            $e.Effect = [System.Windows.Forms.DragDropEffects]::Copy
+        }
+        else {
+            $e.Effect = [System.Windows.Forms.DragDropEffects]::None
+        }
+    }
+
+    $qrDragDrop = {
+        param($sender, $e)
+        $bmp = $null
+        try {
+            $formats = $e.Data.GetFormats()
+            if ($formats -contains "FileDrop") {
+                $files = [string[]]$e.Data.GetData("FileDrop")
+                if ($null -ne $files -and $files.Count -gt 0 -and (Test-Path -LiteralPath $files[0])) {
+                    $bmp = New-Object System.Drawing.Bitmap($files[0])
+                }
+            }
+            elseif ($formats -contains "Bitmap") {
+                $rawImg = $e.Data.GetData("Bitmap")
+                if ($null -ne $rawImg) { $bmp = New-Object System.Drawing.Bitmap($rawImg) }
+            }
+            elseif ($formats -contains "DeviceIndependentBitmap") {
+                $dibStream = $e.Data.GetData("DeviceIndependentBitmap") -as [System.IO.MemoryStream]
+                if ($null -ne $dibStream) {
+                    $dibBytes = $dibStream.ToArray()
+                    $headerSize = [BitConverter]::ToInt32($dibBytes, 0)
+                    $width = [BitConverter]::ToInt32($dibBytes, 4)
+                    $height = [BitConverter]::ToInt32($dibBytes, 8)
+                    $bpp = [BitConverter]::ToInt16($dibBytes, 14)
+                    if ($width -gt 0 -and $height -ne 0 -and ($bpp -eq 24 -or $bpp -eq 32)) {
+                        $bmpFileSize = 14 + $dibBytes.Length
+                        $fullBmp = New-Object byte[] $bmpFileSize
+                        $fullBmp[0] = 0x42; $fullBmp[1] = 0x4D
+                        [BitConverter]::GetBytes($bmpFileSize).CopyTo($fullBmp, 2)
+                        [BitConverter]::GetBytes(14 + $headerSize).CopyTo($fullBmp, 10)
+                        [Buffer]::BlockCopy($dibBytes, 0, $fullBmp, 14, $dibBytes.Length)
+                        $ms = New-Object System.IO.MemoryStream(, $fullBmp)
+						$tmpBmp = New-Object System.Drawing.Bitmap($ms)
+						$bmp = New-Object System.Drawing.Bitmap($tmpBmp)
+						$tmpBmp.Dispose()
+						$ms.Dispose()
+                    }
+                }
+            }
+
+            # Handle browser drags (HTML <img src="data:image/...;base64,..."> or URL)
+            if ($null -eq $bmp) {
+                $imgSrc = $null
+                if ($formats -contains "HTML Format") {
+                    $html = [string]$e.Data.GetData("HTML Format")
+                    if ($html -match '<img[^>]+src=["'']([^"'']+)["'']') {
+                        $imgSrc = $Matches[1]
+                    }
+                }
+                if ([string]::IsNullOrWhiteSpace($imgSrc) -and ($formats -contains "UniformResourceLocatorW")) {
+                    $uStream = $e.Data.GetData("UniformResourceLocatorW") -as [System.IO.MemoryStream]
+                    if ($null -ne $uStream) {
+                        $imgSrc = ([System.Text.Encoding]::Unicode.GetString($uStream.ToArray())).Trim([char]0)
+                    }
+                }
+                if ([string]::IsNullOrWhiteSpace($imgSrc) -and ($formats -contains "Text")) {
+                    $imgSrc = ([string]$e.Data.GetData("Text")).Trim()
+                }
+
+                if (-not [string]::IsNullOrWhiteSpace($imgSrc)) {
+                    if ($imgSrc -match '^data:image/[^;]+;base64,(.+)$') {
+                        [byte[]]$imgBytes = [Convert]::FromBase64String($Matches[1])
+                        $ms = New-Object System.IO.MemoryStream(, $imgBytes)
+                        $bmp = New-Object System.Drawing.Bitmap($ms)
+                        $ms.Dispose()
+                    }
+                    elseif ($imgSrc -match '^https?://') {
+                        $wc = New-Object System.Net.WebClient
+                        [byte[]]$imgBytes = $wc.DownloadData($imgSrc)
+                        $wc.Dispose()
+                        $ms = New-Object System.IO.MemoryStream(, $imgBytes)
+                        $bmp = New-Object System.Drawing.Bitmap($ms)
+                        $ms.Dispose()
+                    }
+                }
+            }
+
+            if ($null -ne $bmp) {
+                $decoded = [MiniPass.PureQrDecoder]::Decode($bmp)
+                if ([string]::IsNullOrWhiteSpace($decoded)) {
+                    [System.Windows.Forms.MessageBox]::Show("QR Decode Failed:`n$([MiniPass.PureQrDecoder]::LastError)", "QR Image Drop", "OK", "Warning") | Out-Null
+                }
+                else {
+                    $txtTotp.Text = $decoded
+                }
+            }
+            else {
+                [System.Windows.Forms.MessageBox]::Show("Could not read an image from the dropped item. If the site uses an SVG/Canvas QR code, click the 'Scan' button instead.", "QR Drop", "OK", "Information") | Out-Null
+            }
+        }
+        catch {
+            [System.Windows.Forms.MessageBox]::Show("Failed to read dropped QR image:`n$($PSItem.Exception.Message)", "QR Image Drop Error", "OK", "Error") | Out-Null
+        }
+        finally {
+            if ($null -ne $bmp) { $bmp.Dispose() }
+        }
+    }
+
+
+    $enableDropRecursive = {
+        param([System.Windows.Forms.Control]$Ctrl)
+        try {
+            $Ctrl.AllowDrop = $true
+            $Ctrl.Add_DragEnter($qrDragEnter)
+            $Ctrl.Add_DragOver($qrDragEnter)
+            $Ctrl.Add_DragDrop($qrDragDrop)
+        }
+        catch { }
+        foreach ($child in $Ctrl.Controls) {
+            & $enableDropRecursive $child
+        }
+    }
+    & $enableDropRecursive $dlg
+
     $lblN = New-Object System.Windows.Forms.Label; $lblN.Text = "Notes:"; $lblN.Location = "10,286"; $lblN.Size = "78,20"; $lblN.ForeColor = $t.Muted
     $txtN = New-Object System.Windows.Forms.TextBox; $txtN.Location = "92,283"; $txtN.Size = "390,46"; $txtN.Multiline = $true; $txtN.AcceptsReturn = $true; $txtN.ScrollBars = "Vertical"; $txtN.Text = $initNotes; $txtN.BorderStyle = "FixedSingle"; $txtN.BackColor = $t.Surface; $txtN.ForeColor = $t.Text
     $tabMain.Controls.AddRange(@(
             $lblG, $cmbG, $lblT, $txtT, $lblU, $txtU, $lblP, $txtP, $btnShow, $btnGen,
             $lblStrengthTitle, $pnlStrengthBg, $lblStrengthVal, $lblLen, $numLen, $chkUpper, $chkLower, $chkNum, $chkSym, $chkEasy,
-            $lblCharset, $txtCharset, $lblUrl, $txtUrl, $lblTotp, $txtTotp, $btnShowTotp, $lblN, $txtN
+            $lblCharset, $txtCharset, $lblUrl, $txtUrl, $lblTotp, $txtTotp, $btnScanTotp, $btnQrTotp, $btnShowTotp, $lblN, $txtN
         ))
-    # --- TAB 2: EXTRA FIELDS & ATTACHMENTS ---
     $updateExtraTabTitle = {
         $tabExtra.Text = "Extra Fields ($($lvFields.Items.Count)) & Attachments ($($lvAtts.Items.Count))"
     }
@@ -4090,10 +5089,7 @@ function Show-EntryDialog {
             $valToCopy = $sel.SubItems[1].Text
             if (-not [string]::IsNullOrEmpty($valToCopy)) {
                 [System.Windows.Forms.Clipboard]::SetText($valToCopy)
-                $statusLabel.Text = "Copied field '$($sel.Text)' (clears in ${ClipboardSecs}s)..."
-                $clipTimer.Stop()
-                $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                $clipTimer.Start()
+                Start-ClipboardCountdown -MessagePrefix "Copied field '$($sel.Text)'"
             }
         })
     $btnDelField.Add_Click({
@@ -4127,7 +5123,7 @@ function Show-EntryDialog {
     $btnAddAtt.Add_Click({
             $ofd = New-Object System.Windows.Forms.OpenFileDialog
             $ofd.Title = "Attach File (Max 100 KB)"
-            $ofd.Filter = "All Files (.)|."
+            $ofd.Filter = "All Files (*.*)|*.*"
             $ofd.Multiselect = $true
             if ($ofd.ShowDialog() -ne "OK") { return }
             $maxBytes = 102400
@@ -4160,7 +5156,7 @@ function Show-EntryDialog {
             $sfd = New-Object System.Windows.Forms.SaveFileDialog
             $sfd.Title = "Save Attachment"
             $sfd.FileName = $sel.Text
-            $sfd.Filter = "All Files (.)|."
+            $sfd.Filter = "All Files (*.*)|*.*"
             if ($sfd.ShowDialog() -eq "OK") {
                 [System.IO.File]::WriteAllBytes($sfd.FileName, [byte[]]$sel.Tag)
                 $statusLabel.Text = "Saved attachment '$($sel.Text)'."
@@ -4183,7 +5179,6 @@ function Show-EntryDialog {
     $txtUrl.Add_TextChanged($markEntryDirty)
     $txtTotp.Add_TextChanged($markEntryDirty)
     $txtN.Add_TextChanged($markEntryDirty)
-    # --- SHARED FOOTER BUTTONS ---
     $btnHistory = New-Object System.Windows.Forms.Button; $btnHistory.Text = "History"; $btnHistory.Location = "12,422"; $btnHistory.Size = "80,32"; $btnHistory.Visible = $isEdit
     Style-DialogButton -Btn $btnHistory -Role "Subtle"
     $btnHistory.Add_Click({
@@ -4196,7 +5191,7 @@ function Show-EntryDialog {
     $dlg.Controls.AddRange(@($btnHistory, $btnSave, $btnCan))
     $dlg.AcceptButton = $btnSave
     $dlg.CancelButton = $btnCan
-    Register-UnsavedCloseGuard -Form $dlg -SaveButton $btnSave -PromptTitle "Unsaved Entry" -PromptMessage "You have unsaved changes to this entry.nnSave changes before closing?" -IsDirtyScript { $script:entryDirty } -ValidateScript {
+    Register-UnsavedCloseGuard -Form $dlg -SaveButton $btnSave -PromptTitle "Unsaved Entry" -PromptMessage "You have unsaved changes to this entry.`n`nSave changes before closing?" -IsDirtyScript { $script:entryDirty } -ValidateScript {
         if ([string]::IsNullOrWhiteSpace($txtT.Text) -or [string]::IsNullOrWhiteSpace($txtP.Text)) {
             [System.Windows.Forms.MessageBox]::Show("Title and Password are required.", "Missing Fields", "OK", "Warning") | Out-Null
             return $false
@@ -4254,23 +5249,23 @@ function Show-EntryDialog {
                 $script:vaultStore.entries.Add([PSCustomObject]@{
                         id           = $newId
                         group_id     = $gidRaw
-                        title        = (Protect-FieldBox -PlainText $txtT.Text.Trim() -Key $script:aesKey)
-                        username     = (Protect-FieldBox -PlainText $txtU.Text.Trim() -Key $script:aesKey)
-                        password     = (Protect-FieldBox -PlainText $txtP.Text -Key $script:aesKey)
-                        url          = (Protect-FieldBox -PlainText $txtUrl.Text.Trim() -Key $script:aesKey)
-                        totp         = (Protect-FieldBox -PlainText $txtTotp.Text.Trim() -Key $script:aesKey)
-                        notes        = (Protect-FieldBox -PlainText $txtN.Text.Trim() -Key $script:aesKey)
-                        updated_at   = $nowIso
-                        is_pinned    = 0
-                        deleted_at   = $null
-                        history      = @()
-                        extra_fields = $newFields
-                        attachments  = $newAtts
-                    })
-            }
-            Save-EncryptedVaultFile
-        }
-        else {
+						title        = (Protect-FieldBox -PlainText $txtT.Text.Trim() -Key $script:aesKey)
+						username     = (Protect-FieldBox -PlainText $txtU.Text.Trim() -Key $script:aesKey)
+						password     = (Protect-FieldBox -PlainText $txtP.Text -Key $script:aesKey)
+						url          = (Protect-FieldBox -PlainText $txtUrl.Text.Trim() -Key $script:aesKey)
+						totp         = (Protect-FieldBox -PlainText $txtTotp.Text.Trim() -Key $script:aesKey)
+						notes        = (Protect-FieldBox -PlainText $txtN.Text.Trim() -Key $script:aesKey)
+						updated_at   = $nowIso
+						is_pinned    = 0
+						deleted_at   = $null
+						history      = @()
+						extra_fields = $newFields
+						attachments  = $newAtts
+				})
+			}
+			Save-EncryptedVaultFile
+		}
+		else {
             $gidVal = if ($null -eq $gidRaw) { [DBNull]::Value } else { $gidRaw }
             $encT = Protect-Secret -PlainText $txtT.Text.Trim()    -Key $script:aesKey
             $encU = Protect-Secret -PlainText $txtU.Text.Trim()    -Key $script:aesKey
@@ -4382,8 +5377,37 @@ SELECT last_insert_rowid();
         Update-Grid -Filter $txtSearch.Text
         $verb = if ($isEdit) { "Updated" } else { "Added" }
         $statusLabel.Text = "$verb '$($txtT.Text.Trim())' ($($lvFields.Items.Count) extra fields, $($lvAtts.Items.Count) attachments)."
+    }	
+    $txtP.Clear()
+    $txtTotp.Clear()
+    $txtU.Clear()
+    $txtN.Clear()
+    foreach ($li in $lvFields.Items) {
+        if ($li.SubItems.Count -gt 1) { $li.SubItems[1].Text = "" }
     }
+    $lvFields.Items.Clear()
+    foreach ($ali in $lvAtts.Items) {
+        if ($ali.Tag -is [byte[]]) {
+            [byte[]]$b = $ali.Tag
+            if ($b.Length -gt 0) { [Array]::Clear($b, 0, $b.Length) }
+        }
+        $ali.Tag = $null
+    }
+    $lvAtts.Items.Clear()
+    foreach ($att in $initAtts) {
+        if ($att.Bytes -is [byte[]] -and $att.Bytes.Length -gt 0) {
+            [Array]::Clear($att.Bytes, 0, $att.Bytes.Length)
+        }
+        $att.Bytes = $null
+    }
+    $initAtts.Clear()
+    $initFields.Clear()
+    $initPass = $null
+    $initTotp = $null
+    $initUser = $null
+    $initNotes = $null
     $dlg.Dispose()
+    [System.GC]::Collect()
 }
 $editSelectedEntryAction = {
     if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
@@ -4517,10 +5541,7 @@ function Show-QuickViewDialog {
         param([string]$Val, [string]$LabelName)
         if (-not [string]::IsNullOrEmpty($Val)) {
             [System.Windows.Forms.Clipboard]::SetText($Val)
-            $statusLabel.Text = "Copied $LabelName for '$title' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied $LabelName for '$title'"
         }
     }
 
@@ -4547,8 +5568,12 @@ function Show-QuickViewDialog {
     $btnQvCopyUrl.Add_Click({ & $copyValHelper $url "URL" })
 
     $lblQvTotpTitle = New-Object System.Windows.Forms.Label; $lblQvTotpTitle.Text = "Live 2FA:"; $lblQvTotpTitle.Location = "18,176"; $lblQvTotpTitle.Size = "85,22"; $lblQvTotpTitle.ForeColor = $t.Muted
-    $lblQvTotpVal = New-Object System.Windows.Forms.Label; $lblQvTotpVal.Location = "108,173"; $lblQvTotpVal.Size = "315,26"; $lblQvTotpVal.Font = New-Object System.Drawing.Font("Consolas", 14, [System.Drawing.FontStyle]::Bold); $lblQvTotpVal.ForeColor = $t.AccentText
+    $lblQvTotpVal = New-Object System.Windows.Forms.Label; $lblQvTotpVal.Location = "108,173"; $lblQvTotpVal.Size = "255,26"; $lblQvTotpVal.Font = New-Object System.Drawing.Font("Consolas", 14, [System.Drawing.FontStyle]::Bold); $lblQvTotpVal.ForeColor = $t.AccentText
     $btnQvCopyTotp = New-Object System.Windows.Forms.Button; $btnQvCopyTotp.Text = "Copy"; $btnQvCopyTotp.Location = "429,172"; $btnQvCopyTotp.Size = "60,26"; Style-DialogButton -Btn $btnQvCopyTotp -Role "Subtle"
+	$btnQvQr = New-Object System.Windows.Forms.Button; $btnQvQr.Text = "QR"; $btnQvQr.Location = "369,172"; $btnQvQr.Size = "54,26"; Style-DialogButton -Btn $btnQvQr -Role "Default"
+    $btnQvQr.Enabled = (-not [string]::IsNullOrWhiteSpace($totpSec))
+    $btnQvQr.Add_Click({ Show-TotpQrDialog -Title $title -Account $user -RawSecret $totpSec })
+    $qvForm.Controls.Add($btnQvQr)
     $btnQvCopyTotp.Enabled = (-not [string]::IsNullOrWhiteSpace($totpSec))
     $script:qvCurrentCode = ""
     $updateQvTotp = {
@@ -4637,7 +5662,7 @@ function Show-QuickViewDialog {
                 $sfd = New-Object System.Windows.Forms.SaveFileDialog
                 $sfd.Title = "Save Attachment"
                 $sfd.FileName = $sel.Text
-                $sfd.Filter = "All Files (.)|."
+                $sfd.Filter = "All Files (*.*)|*.*"
                 if ($sfd.ShowDialog() -eq "OK") {
                     [System.IO.File]::WriteAllBytes($sfd.FileName, [byte[]]$sel.Tag)
                     $statusLabel.Text = "Saved attachment '$($sel.Text)'."
@@ -4661,16 +5686,47 @@ function Show-QuickViewDialog {
             $btnQvEdit, $btnQvClose
         ))
     $qvForm.CancelButton = $btnQvClose
-    $qvForm.Add_FormClosing({
+        $qvForm.Add_FormClosing({
             $qvTimer.Stop()
             $qvTimer.Dispose()
+            $txtQvP.Clear()
+            $txtQvU.Clear()
+            $txtQvNotes.Clear()
+            foreach ($li in $lvQv.Items) {
+                if ($li.SubItems.Count -gt 1) { $li.SubItems[1].Text = "" }
+            }
+            $lvQv.Items.Clear()
+            foreach ($ali in $lvQvAtt.Items) {
+                if ($ali.Tag -is [byte[]]) {
+                    [byte[]]$b = $ali.Tag
+                    if ($b.Length -gt 0) { [Array]::Clear($b, 0, $b.Length) }
+                }
+                $ali.Tag = $null
+            }
+            $lvQvAtt.Items.Clear()
+            foreach ($att in $attachments) {
+                if ($att.Bytes -is [byte[]] -and $att.Bytes.Length -gt 0) {
+                    [Array]::Clear($att.Bytes, 0, $att.Bytes.Length)
+                }
+                $att.Bytes = $null
+            }
+            $attachments.Clear()
+            $extraFields.Clear()
             $pass = $null
+            $user = $null
+            $notes = $null
             $totpSec = $null
             $script:qvCurrentCode = $null
         })
-    [void]$qvForm.ShowDialog()
-    $qvForm.Dispose()
+    try {
+        [void]$qvForm.ShowDialog()
+    }
+    finally {
+        $qvForm.Dispose()
+        [System.GC]::Collect()
+    }
 }
+
 $quickViewAction = {
     if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
     if ($grid.SelectedRows.Count -eq 0) { return }
@@ -4706,35 +5762,50 @@ $duplicateEntryAction = {
     if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
     if ($grid.SelectedRows.Count -eq 0) { return }
     $srcId = [int]$grid.SelectedRows.Item(0).Cells["ID"].Value
+
     if ($script:vaultMode -eq "File") {
         $ent = $script:vaultStore.entries | Where-Object { [int]$PSItem.id -eq $srcId } | Select-Object -First 1
         if ($null -eq $ent) { return }
         $origTit = Unprotect-FieldBox -Box $ent.title -Key $script:aesKey
         $copyTitle = "$origTit (Copy)"
         $nowIso = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss")
+
         $clonedFields = @()
         foreach ($cf in $ent.extra_fields) {
             $fn = Unprotect-FieldBox -Box $cf.name -Key $script:aesKey
             $fv = Unprotect-FieldBox -Box $cf.value -Key $script:aesKey
             $clonedFields += [PSCustomObject]@{ name = (Protect-FieldBox -PlainText $fn -Key $script:aesKey); value = (Protect-FieldBox -PlainText $fv -Key $script:aesKey) }
+            $fv = $null
         }
         $clonedAtts = @()
         foreach ($att in $ent.attachments) {
             $an = Unprotect-FieldBox -Box $att.name -Key $script:aesKey
             [byte[]]$ab = Unprotect-BytesBox -Box $att.data -Key $script:aesKey
-            $clonedAtts += [PSCustomObject]@{ name = (Protect-FieldBox -PlainText $an -Key $script:aesKey); data = (Protect-BytesBox -PlainBytes $ab -Key $script:aesKey) }
+            try {
+                $clonedAtts += [PSCustomObject]@{ name = (Protect-FieldBox -PlainText $an -Key $script:aesKey); data = (Protect-BytesBox -PlainBytes $ab -Key $script:aesKey) }
+            }
+            finally {
+                if ($ab.Length -gt 0) { [Array]::Clear($ab, 0, $ab.Length) }
+            }
         }
+
+        $pUsr = Unprotect-FieldBox -Box $ent.username -Key $script:aesKey
+        $pPwd = Unprotect-FieldBox -Box $ent.password -Key $script:aesKey
+        $pUrl = Unprotect-FieldBox -Box $ent.url -Key $script:aesKey
+        $pOtp = Unprotect-FieldBox -Box $ent.totp -Key $script:aesKey
+        $pNot = Unprotect-FieldBox -Box $ent.notes -Key $script:aesKey
+
         $newId = [int]$script:vaultStore.nextEntryId
         $script:vaultStore.nextEntryId = $newId + 1
         $script:vaultStore.entries.Add([PSCustomObject]@{
                 id           = $newId
                 group_id     = $ent.group_id
                 title        = (Protect-FieldBox -PlainText $copyTitle -Key $script:aesKey)
-                username     = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $ent.username -Key $script:aesKey) -Key $script:aesKey)
-                password     = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $ent.password -Key $script:aesKey) -Key $script:aesKey)
-                url          = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $ent.url -Key $script:aesKey) -Key $script:aesKey)
-                totp         = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $ent.totp -Key $script:aesKey) -Key $script:aesKey)
-                notes        = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $ent.notes -Key $script:aesKey) -Key $script:aesKey)
+                username     = (Protect-FieldBox -PlainText $pUsr -Key $script:aesKey)
+                password     = (Protect-FieldBox -PlainText $pPwd -Key $script:aesKey)
+                url          = (Protect-FieldBox -PlainText $pUrl -Key $script:aesKey)
+                totp         = (Protect-FieldBox -PlainText $pOtp -Key $script:aesKey)
+                notes        = (Protect-FieldBox -PlainText $pNot -Key $script:aesKey)
                 updated_at   = $nowIso
                 is_pinned    = [int]$ent.is_pinned
                 deleted_at   = $null
@@ -4742,37 +5813,58 @@ $duplicateEntryAction = {
                 extra_fields = $clonedFields
                 attachments  = $clonedAtts
             })
+        $pUsr = $null; $pPwd = $null; $pOtp = $null; $pNot = $null
         Save-EncryptedVaultFile
         Update-Grid -Filter $txtSearch.Text
         $statusLabel.Text = "Duplicated entry as '$copyTitle' ($($clonedFields.Count) extra fields)."
         return
     }
-    $cmd = $script:conn.CreateCommand()
-    $cmd.CommandText = "SELECT group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv, COALESCE(is_pinned, 0) AS is_pinned FROM entries WHERE id = @id;"
-    $cmd.Parameters.AddWithValue("@id", $srcId) | Out-Null
-    $r = $cmd.ExecuteReader()
-    if ($r.Read()) {
-        $gidVal = if ($r["group_id"] -is [DBNull]) { [DBNull]::Value } else { [int]$r["group_id"] }
-        $origTit = Unprotect-Secret -Cipher ([byte[]]$r["title"]) -IV ([byte[]]$r["title_iv"]) -Key $script:aesKey
-        $origUsr = Unprotect-Secret -Cipher ([byte[]]$r["username"]) -IV ([byte[]]$r["user_iv"]) -Key $script:aesKey
-        $origPass = Unprotect-Secret -Cipher ([byte[]]$r["encrypted_password"]) -IV ([byte[]]$r["iv"]) -Key $script:aesKey
-        $origUrl = if ($r["url"] -is [DBNull] -or $r["url_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$r["url"]) -IV ([byte[]]$r["url_iv"]) -Key $script:aesKey }
-        $origTotp = if ($r["totp_secret"] -is [DBNull] -or $r["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$r["totp_secret"]) -IV ([byte[]]$r["totp_iv"]) -Key $script:aesKey }
-        $origNote = Unprotect-Secret -Cipher ([byte[]]$r["notes"]) -IV ([byte[]]$r["notes_iv"]) -Key $script:aesKey
-        $origPin = [int]$r["is_pinned"]
-        $r.Close()
-        $srcFields = New-Object System.Collections.Generic.List[PSCustomObject]
+
+    $activeReader = $null
+    $srcFields = New-Object System.Collections.Generic.List[PSCustomObject]
+    $srcAtts = New-Object System.Collections.Generic.List[PSCustomObject]
+    $origUsr = $null; $origPass = $null; $origTotp = $null; $origNote = $null
+    try {
+        $cmd = $script:conn.CreateCommand()
+        $cmd.CommandText = "SELECT group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv, COALESCE(is_pinned, 0) AS is_pinned FROM entries WHERE id = @id;"
+        $cmd.Parameters.AddWithValue("@id", $srcId) | Out-Null
+        $activeReader = $cmd.ExecuteReader()
+        if (-not $activeReader.Read()) { return }
+
+        $gidVal = if ($activeReader["group_id"] -is [DBNull]) { [DBNull]::Value } else { [int]$activeReader["group_id"] }
+        $origTit = Unprotect-Secret -Cipher ([byte[]]$activeReader["title"]) -IV ([byte[]]$activeReader["title_iv"]) -Key $script:aesKey
+        $origUsr = Unprotect-Secret -Cipher ([byte[]]$activeReader["username"]) -IV ([byte[]]$activeReader["user_iv"]) -Key $script:aesKey
+        $origPass = Unprotect-Secret -Cipher ([byte[]]$activeReader["encrypted_password"]) -IV ([byte[]]$activeReader["iv"]) -Key $script:aesKey
+        $origUrl = if ($activeReader["url"] -is [DBNull] -or $activeReader["url_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$activeReader["url"]) -IV ([byte[]]$activeReader["url_iv"]) -Key $script:aesKey }
+        $origTotp = if ($activeReader["totp_secret"] -is [DBNull] -or $activeReader["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$activeReader["totp_secret"]) -IV ([byte[]]$activeReader["totp_iv"]) -Key $script:aesKey }
+        $origNote = Unprotect-Secret -Cipher ([byte[]]$activeReader["notes"]) -IV ([byte[]]$activeReader["notes_iv"]) -Key $script:aesKey
+        $origPin = [int]$activeReader["is_pinned"]
+        $activeReader.Close(); $activeReader = $null
+
         $fCmd = $script:conn.CreateCommand()
         $fCmd.CommandText = "SELECT field_name, name_iv, field_value, val_iv FROM entry_fields WHERE entry_id = @eid ORDER BY id ASC;"
         $fCmd.Parameters.AddWithValue("@eid", $srcId) | Out-Null
-        $fr = $fCmd.ExecuteReader()
-        while ($fr.Read()) {
+        $activeReader = $fCmd.ExecuteReader()
+        while ($activeReader.Read()) {
             $srcFields.Add([PSCustomObject]@{
-                    Name  = Unprotect-Secret -Cipher ([byte[]]$fr["field_name"]) -IV ([byte[]]$fr["name_iv"]) -Key $script:aesKey
-                    Value = Unprotect-Secret -Cipher ([byte[]]$fr["field_value"]) -IV ([byte[]]$fr["val_iv"]) -Key $script:aesKey
+                    Name  = Unprotect-Secret -Cipher ([byte[]]$activeReader["field_name"]) -IV ([byte[]]$activeReader["name_iv"]) -Key $script:aesKey
+                    Value = Unprotect-Secret -Cipher ([byte[]]$activeReader["field_value"]) -IV ([byte[]]$activeReader["val_iv"]) -Key $script:aesKey
                 })
         }
-        $fr.Close()
+        $activeReader.Close(); $activeReader = $null
+
+        $aCmd = $script:conn.CreateCommand()
+        $aCmd.CommandText = "SELECT file_name, name_iv, file_data, data_iv FROM entry_attachments WHERE entry_id = @eid ORDER BY id ASC;"
+        $aCmd.Parameters.AddWithValue("@eid", $srcId) | Out-Null
+        $activeReader = $aCmd.ExecuteReader()
+        while ($activeReader.Read()) {
+            $srcAtts.Add([PSCustomObject]@{
+                    Name  = Unprotect-Secret -Cipher ([byte[]]$activeReader["file_name"]) -IV ([byte[]]$activeReader["name_iv"]) -Key $script:aesKey
+                    Bytes = Unprotect-Bytes -Cipher ([byte[]]$activeReader["file_data"]) -IV ([byte[]]$activeReader["data_iv"]) -Key $script:aesKey
+                })
+        }
+        $activeReader.Close(); $activeReader = $null
+
         $copyTitle = "$origTit (Copy)"
         $encT = Protect-Secret -PlainText $copyTitle -Key $script:aesKey
         $encU = Protect-Secret -PlainText $origUsr   -Key $script:aesKey
@@ -4780,71 +5872,60 @@ $duplicateEntryAction = {
         $encUrl = Protect-Secret -PlainText $origUrl   -Key $script:aesKey
         $encTotp = Protect-Secret -PlainText $origTotp  -Key $script:aesKey
         $encN = Protect-Secret -PlainText $origNote  -Key $script:aesKey
+
         $insCmd = $script:conn.CreateCommand()
         $insCmd.CommandText = @"
 INSERT INTO entries (group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv, is_pinned)
 VALUES (@gid, @t, @tiv, @u, @uiv, @p, @piv, @url, @urliv, @totp, @totpiv, @n, @niv, @pin);
 SELECT last_insert_rowid();
 "@
-        $insCmd.Parameters.AddWithValue("@gid", $gidVal)          | Out-Null
-        $insCmd.Parameters.AddWithValue("@t", $encT.Cipher)     | Out-Null
-        $insCmd.Parameters.AddWithValue("@tiv", $encT.IV)         | Out-Null
-        $insCmd.Parameters.AddWithValue("@u", $encU.Cipher)     | Out-Null
-        $insCmd.Parameters.AddWithValue("@uiv", $encU.IV)         | Out-Null
-        $insCmd.Parameters.AddWithValue("@p", $encP.Cipher)     | Out-Null
-        $insCmd.Parameters.AddWithValue("@piv", $encP.IV)         | Out-Null
-        $insCmd.Parameters.AddWithValue("@url", $encUrl.Cipher)   | Out-Null
-        $insCmd.Parameters.AddWithValue("@urliv", $encUrl.IV)       | Out-Null
-        $insCmd.Parameters.AddWithValue("@totp", $encTotp.Cipher)  | Out-Null
-        $insCmd.Parameters.AddWithValue("@totpiv", $encTotp.IV)      | Out-Null
-        $insCmd.Parameters.AddWithValue("@n", $encN.Cipher)     | Out-Null
-        $insCmd.Parameters.AddWithValue("@niv", $encN.IV)         | Out-Null
-        $insCmd.Parameters.AddWithValue("@pin", $origPin)         | Out-Null
+        $insCmd.Parameters.AddWithValue("@gid", $gidVal) | Out-Null; $insCmd.Parameters.AddWithValue("@t", $encT.Cipher) | Out-Null; $insCmd.Parameters.AddWithValue("@tiv", $encT.IV) | Out-Null
+        $insCmd.Parameters.AddWithValue("@u", $encU.Cipher) | Out-Null; $insCmd.Parameters.AddWithValue("@uiv", $encU.IV) | Out-Null; $insCmd.Parameters.AddWithValue("@p", $encP.Cipher) | Out-Null
+        $insCmd.Parameters.AddWithValue("@piv", $encP.IV) | Out-Null; $insCmd.Parameters.AddWithValue("@url", $encUrl.Cipher) | Out-Null; $insCmd.Parameters.AddWithValue("@urliv", $encUrl.IV) | Out-Null
+        $insCmd.Parameters.AddWithValue("@totp", $encTotp.Cipher) | Out-Null; $insCmd.Parameters.AddWithValue("@totpiv", $encTotp.IV) | Out-Null; $insCmd.Parameters.AddWithValue("@n", $encN.Cipher) | Out-Null
+        $insCmd.Parameters.AddWithValue("@niv", $encN.IV) | Out-Null; $insCmd.Parameters.AddWithValue("@pin", $origPin) | Out-Null
         $newEntryId = [int]$insCmd.ExecuteScalar()
+
         foreach ($cf in $srcFields) {
-            $encFn = Protect-Secret -PlainText $cf.Name  -Key $script:aesKey
-            $encFv = Protect-Secret -PlainText $cf.Value -Key $script:aesKey
+            $encFn = Protect-Secret -PlainText $cf.Name -Key $script:aesKey; $encFv = Protect-Secret -PlainText $cf.Value -Key $script:aesKey
             $insFCmd = $script:conn.CreateCommand()
             $insFCmd.CommandText = "INSERT INTO entry_fields (entry_id, field_name, name_iv, field_value, val_iv) VALUES (@eid, @fn, @niv, @fv, @viv);"
-            $insFCmd.Parameters.AddWithValue("@eid", $newEntryId)   | Out-Null
-            $insFCmd.Parameters.AddWithValue("@fn", $encFn.Cipher) | Out-Null
-            $insFCmd.Parameters.AddWithValue("@niv", $encFn.IV)     | Out-Null
-            $insFCmd.Parameters.AddWithValue("@fv", $encFv.Cipher) | Out-Null
-            $insFCmd.Parameters.AddWithValue("@viv", $encFv.IV)     | Out-Null
+            $insFCmd.Parameters.AddWithValue("@eid", $newEntryId) | Out-Null; $insFCmd.Parameters.AddWithValue("@fn", $encFn.Cipher) | Out-Null; $insFCmd.Parameters.AddWithValue("@niv", $encFn.IV) | Out-Null
+            $insFCmd.Parameters.AddWithValue("@fv", $encFv.Cipher) | Out-Null; $insFCmd.Parameters.AddWithValue("@viv", $encFv.IV) | Out-Null
             $insFCmd.ExecuteNonQuery() | Out-Null
         }
-        $aCmd = $script:conn.CreateCommand()
-        $aCmd.CommandText = "SELECT file_name, name_iv, file_data, data_iv FROM entry_attachments WHERE entry_id = @eid ORDER BY id ASC;"
-        $aCmd.Parameters.AddWithValue("@eid", $srcId) | Out-Null
-        $ar = $aCmd.ExecuteReader()
-        $srcAtts = New-Object System.Collections.Generic.List[PSCustomObject]
-        while ($ar.Read()) {
-            $srcAtts.Add([PSCustomObject]@{
-                    Name  = Unprotect-Secret -Cipher ([byte[]]$ar["file_name"]) -IV ([byte[]]$ar["name_iv"]) -Key $script:aesKey
-                    Bytes = Unprotect-Bytes -Cipher ([byte[]]$ar["file_data"]) -IV ([byte[]]$ar["data_iv"]) -Key $script:aesKey
-                })
-        }
-        $ar.Close()
         foreach ($att in $srcAtts) {
-            $encAn = Protect-Secret -PlainText $att.Name -Key $script:aesKey
-            $encAd = Protect-Bytes -PlainBytes $att.Bytes -Key $script:aesKey
+            $encAn = Protect-Secret -PlainText $att.Name -Key $script:aesKey; $encAd = Protect-Bytes -PlainBytes $att.Bytes -Key $script:aesKey
             $insACmd = $script:conn.CreateCommand()
             $insACmd.CommandText = "INSERT INTO entry_attachments (entry_id, file_name, name_iv, file_data, data_iv, file_size) VALUES (@eid, @fn, @niv, @fd, @div, @fsz);"
-            $insACmd.Parameters.AddWithValue("@eid", $newEntryId)         | Out-Null
-            $insACmd.Parameters.AddWithValue("@fn", $encAn.Cipher)        | Out-Null
-            $insACmd.Parameters.AddWithValue("@niv", $encAn.IV)           | Out-Null
-            $insACmd.Parameters.AddWithValue("@fd", $encAd.Cipher)        | Out-Null
-            $insACmd.Parameters.AddWithValue("@div", $encAd.IV)           | Out-Null
-            $insACmd.Parameters.AddWithValue("@fsz", $att.Bytes.Length)   | Out-Null
-            $insACmd.ExecuteNonQuery() | Out-Null
-        }
-        Update-Grid -Filter $txtSearch.Text
-        $statusLabel.Text = "Duplicated entry as '$copyTitle' ($($srcFields.Count) extra fields)."
-    }
-    else {
-        $r.Close()
+            $insACmd.Parameters.AddWithValue("@eid", $newEntryId) | Out-Null; $insACmd.Parameters.AddWithValue("@fn", $encAn.Cipher) | Out-Null; $insACmd.Parameters.AddWithValue("@niv", $encAn.IV) | Out-Null
+			$insACmd.Parameters.AddWithValue("@fd", $encAd.Cipher) | Out-Null; $insACmd.Parameters.AddWithValue("@div", $encAd.IV) | Out-Null; $insACmd.Parameters.AddWithValue("@fsz", $att.Bytes.Length) | Out-Null
+			$insACmd.ExecuteNonQuery() | Out-Null
+		}
+		Update-Grid -Filter $txtSearch.Text
+		$statusLabel.Text = "Duplicated entry as '$copyTitle' ($($srcFields.Count) extra fields)."
+	}
+	finally {
+		if ($null -ne $activeReader) { try { $activeReader.Close() } catch { } }
+		$origUsr = $null; $origPass = $null; $origTotp = $null; $origNote = $null
+		foreach ($cf in $srcFields) { $cf.Value = $null }
+		$srcFields.Clear()
+		foreach ($att in $srcAtts) {
+			if ($att.Bytes -is [byte[]] -and $att.Bytes.Length -gt 0) { [Array]::Clear($att.Bytes, 0, $att.Bytes.Length) }
+			$att.Bytes = $null
+		}
+		$srcAtts.Clear()
+		[System.GC]::Collect()
+	}
+}
+$script:skipTrayOnNextMinimize = $false
+$invokePostCopyMinimize = {
+    if ($MinimizeAfterCopy) {
+        $script:skipTrayOnNextMinimize = $true
+        $mainForm.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
     }
 }
+
 $copyPasswordAction = {
     if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
     if ($grid.SelectedRows.Count -eq 0) { return }
@@ -4856,12 +5937,8 @@ $copyPasswordAction = {
         $ent = $script:vaultStore.entries | Where-Object { [int]$PSItem.id -eq $id } | Select-Object -First 1
         if ($null -ne $ent) {
             $plain = Unprotect-FieldBox -Box $ent.password -Key $script:aesKey
-            [System.Windows.Forms.Clipboard]::SetText($plain)
-            $plain = $null
-            $statusLabel.Text = "Copied PASSWORD for '$title' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            try { Set-VaultClipboard -SecretText $plain -MessagePrefix "Copied PASSWORD for '$title'" } finally { $plain = $null }
+            & $invokePostCopyMinimize
         }
         return
     }
@@ -4870,16 +5947,14 @@ $copyPasswordAction = {
     $cmd.CommandText = "SELECT encrypted_password, iv FROM entries WHERE id = @id;"
     $cmd.Parameters.AddWithValue("@id", $id) | Out-Null
     $r = $cmd.ExecuteReader()
-    if ($r.Read()) {
-        $plain = Unprotect-Secret -Cipher ([byte[]]$r["encrypted_password"]) -IV ([byte[]]$r["iv"]) -Key $script:aesKey
-        [System.Windows.Forms.Clipboard]::SetText($plain)
-        $plain = $null
-        $statusLabel.Text = "Copied PASSWORD for '$title' (clears in ${ClipboardSecs}s)..."
-        $clipTimer.Stop()
-        $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-        $clipTimer.Start()
+    try {
+        if ($r.Read()) {
+            $plain = Unprotect-Secret -Cipher ([byte[]]$r["encrypted_password"]) -IV ([byte[]]$r["iv"]) -Key $script:aesKey
+            try { Set-VaultClipboard -SecretText $plain -MessagePrefix "Copied PASSWORD for '$title'" } finally { $plain = $null }
+            & $invokePostCopyMinimize
+        }
     }
-    $r.Close()
+    finally { $r.Close() }
 }
 
 $copyUsernameAction = {
@@ -4893,17 +5968,11 @@ $copyUsernameAction = {
         $ent = $script:vaultStore.entries | Where-Object { [int]$PSItem.id -eq $id } | Select-Object -First 1
         if ($null -ne $ent) {
             $username = Unprotect-FieldBox -Box $ent.username -Key $script:aesKey
-            if ([string]::IsNullOrEmpty($username)) {
-                $statusLabel.Text = "No username stored for '$title'."
+            try {
+                if ([string]::IsNullOrEmpty($username)) { $statusLabel.Text = "No username stored for '$title'." }
+                else { Set-VaultClipboard -SecretText $username -MessagePrefix "Copied USERNAME for '$title'"; & $invokePostCopyMinimize }
             }
-            else {
-                [System.Windows.Forms.Clipboard]::SetText($username)
-                $statusLabel.Text = "Copied USERNAME for '$title' (clears in ${ClipboardSecs}s)..."
-                $clipTimer.Stop()
-                $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                $clipTimer.Start()
-            }
-            $username = $null
+            finally { $username = $null }
         }
         return
     }
@@ -4912,21 +5981,17 @@ $copyUsernameAction = {
     $cmd.CommandText = "SELECT username, user_iv FROM entries WHERE id = @id;"
     $cmd.Parameters.AddWithValue("@id", $id) | Out-Null
     $r = $cmd.ExecuteReader()
-    if ($r.Read()) {
-        $username = Unprotect-Secret -Cipher ([byte[]]$r["username"]) -IV ([byte[]]$r["user_iv"]) -Key $script:aesKey
-        if ([string]::IsNullOrEmpty($username)) {
-            $statusLabel.Text = "No username stored for '$title'."
+    try {
+        if ($r.Read()) {
+            $username = Unprotect-Secret -Cipher ([byte[]]$r["username"]) -IV ([byte[]]$r["user_iv"]) -Key $script:aesKey
+            try {
+                if ([string]::IsNullOrEmpty($username)) { $statusLabel.Text = "No username stored for '$title'." }
+                else { Set-VaultClipboard -SecretText $username -MessagePrefix "Copied USERNAME for '$title'"; & $invokePostCopyMinimize }
+            }
+            finally { $username = $null }
         }
-        else {
-            [System.Windows.Forms.Clipboard]::SetText($username)
-            $statusLabel.Text = "Copied USERNAME for '$title' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
-        }
-        $username = $null
     }
-    $r.Close()
+    finally { $r.Close() }
 }
 
 $copyTotpAction = {
@@ -4939,23 +6004,15 @@ $copyTotpAction = {
     if ($script:vaultMode -eq "File") {
         $ent = $script:vaultStore.entries | Where-Object { [int]$PSItem.id -eq $id } | Select-Object -First 1
         $secretVal = if ($null -ne $ent) { Unprotect-FieldBox -Box $ent.totp -Key $script:aesKey } else { "" }
-        if ([string]::IsNullOrWhiteSpace($secretVal)) {
-            $statusLabel.Text = "No 2FA secret configured for '$title'."
-        }
-        else {
-            $totpRes = Get-TotpCode -Base32Secret $secretVal
-            if ($null -eq $totpRes) {
-                $statusLabel.Text = "Invalid 2FA secret for '$title'."
-            }
+        try {
+            if ([string]::IsNullOrWhiteSpace($secretVal)) { $statusLabel.Text = "No 2FA secret configured for '$title'." }
             else {
-                [System.Windows.Forms.Clipboard]::SetText($totpRes.Code)
-                $statusLabel.Text = "Copied 2FA code $($totpRes.Code) for '$title' ($($totpRes.Remaining)s left, clears in ${ClipboardSecs}s)..."
-                $clipTimer.Stop()
-                $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                $clipTimer.Start()
+                $totpRes = Get-TotpCode -Base32Secret $secretVal
+                if ($null -eq $totpRes) { $statusLabel.Text = "Invalid 2FA secret for '$title'." }
+                else { Set-VaultClipboard -SecretText $totpRes.Code -MessagePrefix "Copied 2FA code $($totpRes.Code) for '$title' ($($totpRes.Remaining)s left)"; & $invokePostCopyMinimize }
             }
         }
-        $secretVal = $null
+        finally { $secretVal = $null }
         return
     }
 
@@ -4963,27 +6020,21 @@ $copyTotpAction = {
     $cmd.CommandText = "SELECT totp_secret, totp_iv FROM entries WHERE id = @id;"
     $cmd.Parameters.AddWithValue("@id", $id) | Out-Null
     $r = $cmd.ExecuteReader()
-    if ($r.Read()) {
-        $secretVal = if ($r["totp_secret"] -is [DBNull] -or $r["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$r["totp_secret"]) -IV ([byte[]]$r["totp_iv"]) -Key $script:aesKey }
-        if ([string]::IsNullOrWhiteSpace($secretVal)) {
-            $statusLabel.Text = "No 2FA secret configured for '$title'."
-        }
-        else {
-            $totpRes = Get-TotpCode -Base32Secret $secretVal
-            if ($null -eq $totpRes) {
-                $statusLabel.Text = "Invalid 2FA secret for '$title'."
+    try {
+        if ($r.Read()) {
+            $secretVal = if ($r["totp_secret"] -is [DBNull] -or $r["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$r["totp_secret"]) -IV ([byte[]]$r["totp_iv"]) -Key $script:aesKey }
+            try {
+                if ([string]::IsNullOrWhiteSpace($secretVal)) { $statusLabel.Text = "No 2FA secret configured for '$title'." }
+                else {
+                    $totpRes = Get-TotpCode -Base32Secret $secretVal
+                    if ($null -eq $totpRes) { $statusLabel.Text = "Invalid 2FA secret for '$title'." }
+                    else { Set-VaultClipboard -SecretText $totpRes.Code -MessagePrefix "Copied 2FA code $($totpRes.Code) for '$title' ($($totpRes.Remaining)s left)"; & $invokePostCopyMinimize }
+                }
             }
-            else {
-                [System.Windows.Forms.Clipboard]::SetText($totpRes.Code)
-                $statusLabel.Text = "Copied 2FA code $($totpRes.Code) for '$title' ($($totpRes.Remaining)s left, clears in ${ClipboardSecs}s)..."
-                $clipTimer.Stop()
-                $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                $clipTimer.Start()
-            }
+            finally { $secretVal = $null }
         }
-        $secretVal = $null
     }
-    $r.Close()
+    finally { $r.Close() }
 }
 
 function Show-TotpPopup {
@@ -5057,7 +6108,6 @@ function Show-TotpPopup {
     $btnCopyNow.Location = New-Object System.Drawing.Point(68, 156)
     $btnCopyNow.Size = New-Object System.Drawing.Size(102, 32)
     Style-DialogButton -Btn $btnCopyNow -Role "Primary"
-
     $btnCloseTotp = New-Object System.Windows.Forms.Button
     $btnCloseTotp.Text = "Close"
     $btnCloseTotp.Location = New-Object System.Drawing.Point(178, 156)
@@ -5096,10 +6146,7 @@ function Show-TotpPopup {
     $btnCopyNow.Add_Click({
             if (-not [string]::IsNullOrEmpty($script:liveRawCode)) {
                 [System.Windows.Forms.Clipboard]::SetText($script:liveRawCode)
-                $statusLabel.Text = "Copied 2FA code $($script:liveRawCode) for '$EntryTitle' (clears in ${ClipboardSecs}s)..."
-                $clipTimer.Stop()
-                $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-                $clipTimer.Start()
+                Start-ClipboardCountdown -MessagePrefix "Copied 2FA code $($script:liveRawCode) for '$EntryTitle'"
                 $btnCopyNow.Text = "Copied!"
             }
         })
@@ -5121,6 +6168,1043 @@ function Show-TotpPopup {
     [void]$totpForm.ShowDialog()
     $totpForm.Dispose()
 }
+if (-not ('MiniPass.QrEncoder' -as [type])) {
+    Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Text;
+
+namespace MiniPass {
+    public static class QrEncoder {
+        private static readonly int[] Cap = { 0, 17, 32, 53, 78, 106, 134 };
+        private static readonly int[] TotalCodewords = { 0, 26, 44, 70, 100, 134, 172 };
+        private static readonly int[] EccCodewords = { 0, 7, 10, 15, 20, 26, 36 };
+        private static readonly int[][] AlignPos = {
+            new int[0], new int[0], new int[]{6,18}, new int[]{6,22}, new int[]{6,26}, new int[]{6,30}, new int[]{6,34}
+        };
+
+        public static Bitmap Render(string text, int scale) {
+        byte[] data = Encoding.UTF8.GetBytes(text);
+        int ver = 1;
+        while (ver <= 6 && data.Length > Cap[ver]) ver++;
+        if (ver > 6) throw new ArgumentException("2FA URI exceeds offline QR capacity.");
+
+        int size = 17 + ver * 4;
+        bool[,] mod = new bool[size, size];
+        bool[,] isFunc = new bool[size, size];
+
+        DrawFinder(mod, isFunc, 0, 0);
+        DrawFinder(mod, isFunc, size - 7, 0);
+        DrawFinder(mod, isFunc, 0, size - 7);
+
+        int[] ap = AlignPos[ver];
+        foreach (int r in ap) foreach (int c in ap) {
+            if ((r == 6 && c == 6) || (r == 6 && c == size - 7) || (r == size - 7 && c == 6)) continue;
+            DrawAlign(mod, isFunc, c, r);
+        }
+
+        for (int i = 8; i < size - 8; i++) {
+            mod[6, i] = mod[i, 6] = (i % 2 == 0);
+            isFunc[6, i] = isFunc[i, 6] = true;
+        }
+        mod[size - 8, 8] = true; isFunc[size - 8, 8] = true;
+        for (int i = 0; i < 9; i++) { isFunc[8, i] = isFunc[i, 8] = true; }
+        for (int i = 0; i < 8; i++) { isFunc[8, size - 1 - i] = isFunc[size - 1 - i, 8] = true; }
+
+        int dataCap = TotalCodewords[ver] - EccCodewords[ver];
+        List<int> bits = new List<int>();
+        AddBits(bits, 0x4, 4);
+        AddBits(bits, data.Length, 8);
+        foreach (byte b in data) AddBits(bits, b, 8);
+        AddBits(bits, 0, Math.Min(4, dataCap * 8 - bits.Count));
+        while (bits.Count % 8 != 0) bits.Add(0);
+
+        byte[] cw = new byte[dataCap];
+        for (int i = 0; i < bits.Count / 8; i++) {
+            int v = 0;
+            for (int b = 0; b < 8; b++) v = (v << 1) | bits[i * 8 + b];
+            cw[i] = (byte)v;
+        }
+        byte[] pad = { 0xEC, 0x11 };
+        for (int i = bits.Count / 8, p = 0; i < dataCap; i++, p++) cw[i] = pad[p % 2];
+
+        byte[] ecc = ComputeRs(cw, EccCodewords[ver]);
+        List<byte> allCw = new List<byte>(cw);
+        allCw.AddRange(ecc);
+
+        int bitIdx = 0;
+        bool up = true;
+        for (int right = size - 1; right >= 1; right -= 2) {
+            if (right == 6) right = 5;
+            for (int vert = 0; vert < size; vert++) {
+                int y = up ? size - 1 - vert : vert;
+                for (int j = 0; j < 2; j++) {
+                    int x = right - j;
+                    if (!isFunc[y, x]) {
+                        bool bit = false;
+                        if (bitIdx < allCw.Count * 8)
+                            bit = ((allCw[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) != 0;
+                        bitIdx++;
+                        mod[y, x] = bit ^ (((x + y) % 2) == 0);
+                    }
+                }
+            }
+            up = !up;
+        }
+
+        // Format info for ECC Level L (01), Mask 0 (000) -> 0x77C4
+        int fmt = 0x77C4;
+        for (int i = 0; i <= 5; i++) mod[8, i] = ((fmt >> i) & 1) != 0;
+        mod[8, 7] = ((fmt >> 6) & 1) != 0;
+        mod[8, 8] = ((fmt >> 7) & 1) != 0;
+        mod[7, 8] = ((fmt >> 8) & 1) != 0;
+        for (int i = 9; i < 15; i++) mod[14 - i, 8] = ((fmt >> i) & 1) != 0;
+        for (int i = 0; i < 8; i++) mod[size - 1 - i, 8] = ((fmt >> i) & 1) != 0;
+        for (int i = 8; i < 15; i++) mod[8, size - 15 + i] = ((fmt >> i) & 1) != 0;
+
+        int quiet = 4;
+        int px = (size + quiet * 2) * scale;
+        Bitmap bmp = new Bitmap(px, px);
+        using (Graphics g = Graphics.FromImage(bmp)) {
+            g.Clear(Color.White);
+            for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++)
+                    if (mod[y, x])
+                        g.FillRectangle(Brushes.Black, (x + quiet) * scale, (y + quiet) * scale, scale, scale);
+        }
+        return bmp;
+    }
+
+    private static void DrawFinder(bool[,] m, bool[,] f, int x, int y) {
+        for (int dy = -1; dy <= 7; dy++) for (int dx = -1; dx <= 7; dx++) {
+            int xx = x + dx, yy = y + dy;
+            if (xx < 0 || yy < 0 || xx >= m.GetLength(0) || yy >= m.GetLength(0)) continue;
+            f[yy, xx] = true;
+            m[yy, xx] = (dx >= 0 && dx <= 6 && dy >= 0 && dy <= 6) &&
+                        (dx == 0 || dx == 6 || dy == 0 || dy == 6 || (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4));
+        }
+    }
+    private static void DrawAlign(bool[,] m, bool[,] f, int cx, int cy) {
+        for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+            f[cy + dy, cx + dx] = true;
+            m[cy + dy, cx + dx] = Math.Max(Math.Abs(dx), Math.Abs(dy)) != 1;
+        }
+    }
+    private static void AddBits(List<int> list, int val, int len) {
+        for (int i = len - 1; i >= 0; i--) list.Add((val >> i) & 1);
+    }
+    private static byte[] ComputeRs(byte[] data, int degree) {
+        byte[] poly = new byte[degree]; poly[degree - 1] = 1;
+        byte root = 1;
+        for (int i = 0; i < degree; i++) {
+            for (int j = 0; j < degree; j++) {
+                poly[j] = Mul(poly[j], root);
+                if (j + 1 < degree) poly[j] ^= poly[j + 1];
+            }
+            root = Mul(root, 0x02);
+        }
+        byte[] rem = new byte[degree];
+        foreach (byte b in data) {
+            byte factor = (byte)(b ^ rem[0]);
+            Array.Copy(rem, 1, rem, 0, degree - 1);
+            rem[degree - 1] = 0;
+            for (int i = 0; i < degree; i++) rem[i] ^= Mul(poly[i], factor);
+        }
+        return rem;
+    }
+    private static byte Mul(byte x, byte y) {
+        int z = 0;
+        for (int i = 7; i >= 0; i--) {
+            z = (z << 1) ^ ((z >> 7) * 0x11D);
+            z ^= ((y >> i) & 1) * x;
+        }
+        return (byte)z;
+    }
+}
+}
+'@
+}
+
+if (-not ('MiniPass.PureQrDecoder' -as [type])) {
+    Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Forms;
+
+namespace MiniPass {
+    public static class PureQrDecoder {
+        public static string LastError = "";
+
+        private static readonly int[][] AlignCoords = new int[][] {
+            null, new int[0], new int[] { 6, 18 }, new int[] { 6, 22 }, new int[] { 6, 26 },
+            new int[] { 6, 30 }, new int[] { 6, 34 }, new int[] { 6, 22, 38 },
+            new int[] { 6, 24, 42 }, new int[] { 6, 26, 46 }, new int[] { 6, 28, 50 }
+        };
+
+        private static readonly int[][] DataCodewordsTable = new int[][] {
+            null,
+            new int[] { 16, 19, 9, 13 }, new int[] { 28, 34, 16, 22 }, new int[] { 44, 55, 26, 34 },
+            new int[] { 64, 80, 36, 48 }, new int[] { 86, 108, 46, 62 }, new int[] { 108, 136, 60, 76 },
+            new int[] { 124, 156, 66, 88 }, new int[] { 154, 194, 86, 110 }, new int[] { 182, 232, 100, 132 },
+            new int[] { 216, 274, 122, 154 }
+        };
+
+        private static readonly int[][] BlockCountTable = new int[][] {
+            null,
+            new int[] { 1, 1, 1, 1 }, new int[] { 1, 1, 1, 1 }, new int[] { 1, 1, 2, 2 },
+            new int[] { 2, 1, 4, 2 }, new int[] { 2, 1, 4, 4 }, new int[] { 4, 2, 4, 4 },
+            new int[] { 4, 2, 5, 6 }, new int[] { 4, 2, 6, 6 }, new int[] { 5, 2, 8, 8 },
+            new int[] { 5, 4, 8, 8 }
+        };
+
+        public static string Decode(Bitmap bmp) {
+            LastError = "";
+            int w = bmp.Width, h = bmp.Height;
+            bool[,] dark = Binarize(bmp, w, h);
+
+            string res = TryDecodePolarity(dark, w, h);
+            if (!string.IsNullOrEmpty(res)) return res;
+
+            bool[,] inv = new bool[w, h];
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                    inv[x, y] = !dark[x, y];
+
+            res = TryDecodePolarity(inv, w, h);
+            if (!string.IsNullOrEmpty(res)) return res;
+
+            if (string.IsNullOrEmpty(LastError))
+                LastError = "Could not decode QR code from captured region (" + w + "x" + h + ").";
+            return null;
+        }
+        private static string TryDecodePolarity(bool[,] dark, int w, int h) {
+            PointF tl, tr, bl;
+            float modSize;
+            if (!LocateFinderPatterns(dark, w, h, out tl, out tr, out bl, out modSize))
+                return null;
+
+            float spanPx = (Distance(tl, tr) + Distance(tl, bl)) / 2f;
+            int estDim = (int)Math.Round(spanPx / modSize) + 7;
+            int estVer = (int)Math.Round((estDim - 17) / 4.0);
+
+            for (int vOffset = 0; vOffset <= 2; vOffset++) {
+                int version = estVer + (vOffset == 0 ? 0 : (vOffset == 1 ? -1 : 1));
+                if (version < 1 || version > 10) continue;
+                int dim = 17 + 4 * version;
+
+                float stepX = (tr.X - tl.X) / (dim - 7f);
+                float stepY = (bl.Y - tl.Y) / (dim - 7f);
+                float originX = tl.X - 3f * stepX;
+                float originY = tl.Y - 3f * stepY;
+
+                bool[,] grid = new bool[dim, dim];
+                for (int r = 0; r < dim; r++) {
+                    int py = Math.Min(h - 1, Math.Max(0, (int)Math.Round(originY + r * stepY)));
+                    for (int c = 0; c < dim; c++) {
+                        int px = Math.Min(w - 1, Math.Max(0, (int)Math.Round(originX + c * stepX)));
+                        grid[r, c] = dark[px, py];
+                    }
+                }
+
+                int formatInfo = ReadFormatInfo(grid, dim);
+                int ecBits = (formatInfo >> 3) & 0x03;
+                int mask = formatInfo & 0x07;
+
+                bool[,] isFunc = BuildFunctionMask(version, dim);
+                int[] maskOrder = new int[] { mask, 0, 1, 2, 3, 4, 5, 6, 7 };
+                int[] ecOrder = new int[] { ecBits, 0, 1, 3, 2 };
+
+                foreach (int m in maskOrder) {
+                    byte[] rawCodewords = ReadCodewords(grid, isFunc, dim, m);
+                    foreach (int ec in ecOrder) {
+                        byte[] dataBytes = Deinterleave(rawCodewords, version, ec);
+                        string text = ParseBitStream(dataBytes, version);
+                        if (!string.IsNullOrEmpty(text) &&
+                            (text.StartsWith("otpauth://", StringComparison.OrdinalIgnoreCase) ||
+                             (text.Length >= 8 && IsPrintableAscii(text) && !IsAllDigits(text)))) {
+                            return text;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static bool IsPrintableAscii(string s) {
+            if (s.Length < 4) return false;
+            foreach (char c in s) if (c < 32 || c > 126) return false;
+            return true;
+        }
+
+        private static bool IsAllDigits(string s) {
+            foreach (char c in s) if (c < '0' || c > '9') return false;
+            return true;
+        }
+
+        private static bool[,] Binarize(Bitmap bmp, int w, int h) {
+            bool[,] dark = new bool[w, h];
+            byte[,] gray = new byte[w, h];
+            int minG = 255, maxG = 0;
+
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try {
+                int stride = bd.Stride;
+                byte[] buf = new byte[stride * h];
+                Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                for (int y = 0; y < h; y++) {
+                    int row = y * stride;
+                    for (int x = 0; x < w; x++) {
+                        int i = row + x * 4;
+                        byte g = (byte)((buf[i + 2] * 77 + buf[i + 1] * 150 + buf[i] * 29) >> 8);
+                        gray[x, y] = g;
+                        if (g < minG) minG = g;
+                        if (g > maxG) maxG = g;
+                    }
+                }
+            }
+            finally { bmp.UnlockBits(bd); }
+
+            byte thresh = (byte)((minG + maxG) / 2);
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                    dark[x, y] = gray[x, y] < thresh;
+
+            return dark;
+        }
+        private static bool LocateFinderPatterns(bool[,] dark, int w, int h,
+            out PointF tl, out PointF tr, out PointF bl, out float modSize) {
+            tl = tr = bl = PointF.Empty;
+            modSize = 0;
+            var clusters = new List<float[]>();
+
+            for (int y = 0; y < h; y++) {
+                int[] state = new int[5];
+                int idx = 0;
+                for (int x = 0; x < w; x++) {
+                    bool isDark = dark[x, y];
+                    if (isDark == (idx % 2 == 0)) {
+                        state[idx]++;
+                    }
+                    else {
+                        if (idx == 4) {
+                            if (CheckRatio(state)) {
+                                float total = state[0] + state[1] + state[2] + state[3] + state[4];
+                                float cx = x - state[4] - state[3] - state[2] / 2f;
+                                float cy;
+                                if (VerifyVertical(dark, w, h, (int)cx, y, out cy)) {
+                                    AddCandidate(clusters, new PointF(cx, cy), total / 7f);
+                                }
+                            }
+                            state[0] = state[2]; state[1] = state[3]; state[2] = state[4];
+                            state[3] = 1; state[4] = 0; idx = 3;
+                        }
+                        else {
+                            idx++;
+                            state[idx] = 1;
+                        }
+                    }
+                }
+            }
+
+            if (clusters.Count < 3) return false;
+
+            clusters.Sort((a, b) => b[3].CompareTo(a[3]));
+            int limit = Math.Min(20, clusters.Count);
+            var pts = new PointF[limit];
+            var mods = new float[limit];
+            for (int i = 0; i < limit; i++) {
+                float cnt = clusters[i][3];
+                pts[i] = new PointF(clusters[i][0] / cnt, clusters[i][1] / cnt);
+                mods[i] = clusters[i][2] / cnt;
+            }
+
+            float bestErr = float.MaxValue;
+            int bestTl = -1, bestTr = -1, bestBl = -1;
+
+            for (int i = 0; i < limit; i++) {
+                for (int j = 0; j < limit; j++) {
+                    if (j == i) continue;
+                    for (int k = 0; k < limit; k++) {
+                        if (k == i || k == j) continue;
+
+                        float vxX = pts[j].X - pts[i].X;
+                        float vxY = pts[j].Y - pts[i].Y;
+                        float vyX = pts[k].X - pts[i].X;
+                        float vyY = pts[k].Y - pts[i].Y;
+
+                        float lenX = (float)Math.Sqrt(vxX * vxX + vxY * vxY);
+                        float lenY = (float)Math.Sqrt(vyX * vyX + vyY * vyY);
+                        if (lenX < mods[i] * 10f || lenY < mods[i] * 10f) continue;
+                        if (vxX <= Math.Abs(vxY) || vyY <= Math.Abs(vyX)) continue;
+
+                        float lenDiff = Math.Abs(lenX - lenY) / Math.Max(lenX, lenY);
+                        float cosAngle = Math.Abs((vxX * vyX + vxY * vyY) / (lenX * lenY));
+                        if (lenDiff > 0.15f || cosAngle > 0.15f) continue;
+
+                        float err = lenDiff + cosAngle;
+                        if (err < bestErr) {
+                            bestErr = err; bestTl = i; bestTr = j; bestBl = k;
+                        }
+                    }
+                }
+            }
+
+            if (bestTl < 0) return false;
+
+            tl = RefineFinderCenter(dark, w, h, pts[bestTl]);
+            tr = RefineFinderCenter(dark, w, h, pts[bestTr]);
+            bl = RefineFinderCenter(dark, w, h, pts[bestBl]);
+            modSize = (mods[bestTl] + mods[bestTr] + mods[bestBl]) / 3f;
+            return true;
+        }
+
+        private static bool CheckRatio(int[] s) {
+            int total = s[0] + s[1] + s[2] + s[3] + s[4];
+            if (total < 7) return false;
+            float unit = total / 7f;
+            float tol = unit * 0.6f;
+            return Math.Abs(s[0] - unit) < tol &&
+                   Math.Abs(s[1] - unit) < tol &&
+                   Math.Abs(s[2] - 3 * unit) < 3 * tol &&
+                   Math.Abs(s[3] - unit) < tol &&
+                   Math.Abs(s[4] - unit) < tol;
+        }
+
+        private static bool VerifyVertical(bool[,] dark, int w, int h, int cx, int startY, out float cy) {
+            cy = 0;
+            if (cx < 0 || cx >= w) return false;
+            int[] s = new int[5];
+            int y = startY;
+            while (y >= 0 && dark[cx, y]) { s[2]++; y--; }
+            if (y < 0) return false;
+            while (y >= 0 && !dark[cx, y]) { s[1]++; y--; }
+            if (y < 0) return false;
+            while (y >= 0 && dark[cx, y]) { s[0]++; y--; }
+
+            y = startY + 1;
+            while (y < h && dark[cx, y]) { s[2]++; y++; }
+            if (y >= h) return false;
+            while (y < h && !dark[cx, y]) { s[3]++; y++; }
+            if (y >= h) return false;
+            while (y < h && dark[cx, y]) { s[4]++; y++; }
+
+            if (!CheckRatio(s)) return false;
+            cy = y - s[4] - s[3] - s[2] / 2f;
+            return true;
+        }
+
+        private static void AddCandidate(List<float[]> clusters, PointF pt, float mod) {
+            for (int i = 0; i < clusters.Count; i++) {
+                float cnt = clusters[i][3];
+                PointF center = new PointF(clusters[i][0] / cnt, clusters[i][1] / cnt);
+                float avgMod = clusters[i][2] / cnt;
+                if (Distance(center, pt) < Math.Max(avgMod, mod) * 2f) {
+                    clusters[i][0] += pt.X; clusters[i][1] += pt.Y;
+                    clusters[i][2] += mod; clusters[i][3] += 1f;
+                    return;
+                }
+            }
+            clusters.Add(new float[] { pt.X, pt.Y, mod, 1f });
+        }
+        private static int ReadFormatInfo(bool[,] grid, int dim) {
+            int bits1 = 0;
+            int[] cols = new int[] { 0, 1, 2, 3, 4, 5, 7, 8 };
+            for (int i = 0; i < 8; i++) bits1 = (bits1 << 1) | (grid[8, cols[i]] ? 1 : 0);
+            int[] rows = new int[] { 7, 5, 4, 3, 2, 1, 0 };
+            for (int i = 0; i < 7; i++) bits1 = (bits1 << 1) | (grid[rows[i], 8] ? 1 : 0);
+
+            int bits2 = 0;
+            for (int i = 0; i < 7; i++) bits2 = (bits2 << 1) | (grid[dim - 1 - i, 8] ? 1 : 0);
+            for (int i = 8; i >= 1; i--) bits2 = (bits2 << 1) | (grid[8, dim - i] ? 1 : 0);
+
+            int bestFmt = 0, bestDist = 16;
+            foreach (int rawBits in new int[] { bits1, bits2 }) {
+                int unmasked = rawBits ^ 0x5412;
+                for (int fmt = 0; fmt < 32; fmt++) {
+                    int bch = fmt << 10;
+                    for (int i = 4; i >= 0; i--)
+                        if (((bch >> (i + 10)) & 1) != 0) bch ^= (0x537 << i);
+                    int code = (fmt << 10) | bch;
+                    int dist = PopCount(code ^ unmasked);
+                    if (dist < bestDist) { bestDist = dist; bestFmt = fmt; }
+                }
+            }
+            return bestFmt;
+        }
+
+        private static bool[,] BuildFunctionMask(int version, int dim) {
+            bool[,] func = new bool[dim, dim];
+            Action<int, int, int, int> mark = (r0, c0, h, w) => {
+                for (int r = Math.Max(0, r0); r < Math.Min(dim, r0 + h); r++)
+                    for (int c = Math.Max(0, c0); c < Math.Min(dim, c0 + w); c++)
+                        func[r, c] = true;
+            };
+            mark(0, 0, 9, 9); mark(0, dim - 8, 9, 8); mark(dim - 8, 0, 8, 9);
+            for (int i = 0; i < dim; i++) { func[6, i] = true; func[i, 6] = true; }
+
+            int[] ac = AlignCoords[version];
+            foreach (int r in ac) {
+                foreach (int c in ac) {
+                    if ((r == 6 && c == 6) || (r == 6 && c == dim - 7) || (r == dim - 7 && c == 6)) continue;
+                    mark(r - 2, c - 2, 5, 5);
+                }
+            }
+            if (version >= 7) { mark(0, dim - 11, 6, 3); mark(dim - 11, 0, 3, 6); }
+            return func;
+        }
+
+        private static byte[] ReadCodewords(bool[,] grid, bool[,] isFunc, int dim, int mask) {
+            var bytes = new List<byte>();
+            int curByte = 0, bitIdx = 0;
+            bool upward = true;
+
+            for (int right = dim - 1; right >= 1; right -= 2) {
+                if (right == 6) right = 5;
+                for (int vert = 0; vert < dim; vert++) {
+                    int r = upward ? (dim - 1 - vert) : vert;
+                    for (int j = 0; j < 2; j++) {
+                        int c = right - j;
+                        if (isFunc[r, c]) continue;
+                        bool bit = grid[r, c] ^ IsMasked(mask, r, c);
+                        curByte = (curByte << 1) | (bit ? 1 : 0);
+                        bitIdx++;
+                        if (bitIdx == 8) { bytes.Add((byte)curByte); curByte = 0; bitIdx = 0; }
+                    }
+                }
+                upward = !upward;
+            }
+            return bytes.ToArray();
+        }
+
+        private static bool IsMasked(int mask, int r, int c) {
+            switch (mask) {
+                case 0: return (r + c) % 2 == 0;
+                case 1: return r % 2 == 0;
+                case 2: return c % 3 == 0;
+                case 3: return (r + c) % 3 == 0;
+                case 4: return ((r / 2) + (c / 3)) % 2 == 0;
+                case 5: return ((r * c) % 2) + ((r * c) % 3) == 0;
+                case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 == 0;
+                case 7: return (((r + c) % 2) + ((r * c) % 3)) % 2 == 0;
+                default: return false;
+            }
+        }
+
+        private static byte[] Deinterleave(byte[] raw, int version, int ecBits) {
+            int totalData = DataCodewordsTable[version][ecBits];
+            int blocks = BlockCountTable[version][ecBits];
+            if (blocks == 1) {
+                byte[] single = new byte[Math.Min(totalData, raw.Length)];
+                Array.Copy(raw, single, single.Length);
+                return single;
+            }
+            int shortBlockData = totalData / blocks;
+            int longBlocks = totalData % blocks;
+            int shortBlocks = blocks - longBlocks;
+
+            byte[] result = new byte[totalData];
+            int rawIdx = 0;
+
+            for (int i = 0; i < shortBlockData; i++) {
+                for (int b = 0; b < blocks; b++) {
+                    int destIdx = b < shortBlocks
+                        ? b * shortBlockData + i
+                        : shortBlocks * shortBlockData + (b - shortBlocks) * (shortBlockData + 1) + i;
+                    if (rawIdx < raw.Length) result[destIdx] = raw[rawIdx++];
+                }
+            }
+            for (int b = shortBlocks; b < blocks; b++) {
+                int destIdx = shortBlocks * shortBlockData + (b - shortBlocks) * (shortBlockData + 1) + shortBlockData;
+                if (rawIdx < raw.Length) result[destIdx] = raw[rawIdx++];
+            }
+            return result;
+        }
+        private static string ParseBitStream(byte[] data, int version) {
+            int bitPos = 0;
+            int totalBits = data.Length * 8;
+            Func<int, int> readBits = (count) => {
+                if (bitPos + count > totalBits) return -1;
+                int val = 0;
+                for (int i = 0; i < count; i++) {
+                    int byteIdx = bitPos >> 3;
+                    int bit = (data[byteIdx] >> (7 - (bitPos & 7))) & 1;
+                    val = (val << 1) | bit;
+                    bitPos++;
+                }
+                return val;
+            };
+
+            var sb = new StringBuilder();
+            while (bitPos + 4 <= totalBits) {
+                int mode = readBits(4);
+                if (mode == 0) break;
+                if (mode == 7) {
+                    int first = readBits(8);
+                    if (first < 0) return null;
+                    if ((first & 0x80) == 0) { }
+                    else if ((first & 0xC0) == 0x80) { if (readBits(8) < 0) return null; }
+                    else { if (readBits(16) < 0) return null; }
+                }
+                else if (mode == 4) {
+                    int lenBits = version <= 9 ? 8 : 16;
+                    int len = readBits(lenBits);
+                    if (len <= 0 || bitPos + len * 8 > totalBits) return null;
+                    byte[] bytes = new byte[len];
+                    for (int i = 0; i < len; i++) {
+                        int b = readBits(8);
+                        if (b < 0) return null;
+                        bytes[i] = (byte)b;
+                    }
+                    sb.Append(Encoding.UTF8.GetString(bytes));
+                    string current = sb.ToString();
+                    if (current.StartsWith("otpauth://", StringComparison.OrdinalIgnoreCase)) return current;
+                }
+                else if (mode == 2) {
+                    const string alpha = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+                    int lenBits = version <= 9 ? 9 : 11;
+                    int len = readBits(lenBits);
+                    if (len <= 0) return null;
+                    while (len >= 2) {
+                        int pair = readBits(11);
+                        if (pair < 0 || pair >= 45 * 45) return null;
+                        sb.Append(alpha[pair / 45]); sb.Append(alpha[pair % 45]);
+                        len -= 2;
+                    }
+                    if (len == 1) {
+                        int single = readBits(6);
+                        if (single < 0 || single >= 45) return null;
+                        sb.Append(alpha[single]);
+                    }
+                }
+                else if (mode == 1) {
+                    int lenBits = version <= 9 ? 10 : 12;
+                    int len = readBits(lenBits);
+                    if (len <= 0) return null;
+                    while (len >= 3) {
+                        int v = readBits(10);
+                        if (v < 0 || v >= 1000) return null;
+                        sb.Append(v.ToString("D3"));
+                        len -= 3;
+                    }
+                    if (len == 2) {
+                        int v = readBits(7);
+                        if (v < 0 || v >= 100) return null;
+                        sb.Append(v.ToString("D2"));
+                    }
+                    else if (len == 1) {
+                        int v = readBits(4);
+                        if (v < 0 || v >= 10) return null;
+                        sb.Append(v.ToString("D1"));
+                    }
+                }
+                else { return null; }
+            }
+            return sb.Length > 0 ? sb.ToString() : null;
+        }
+
+        private static float Distance(PointF a, PointF b) {
+            float dx = a.X - b.X, dy = a.Y - b.Y;
+            return (float)Math.Sqrt(dx * dx + dy * dy);
+        }
+
+        private static int PopCount(int v) {
+            int c = 0;
+            while (v != 0) { c += v & 1; v >>= 1; }
+            return c;
+        }
+
+        private static PointF RefineFinderCenter(bool[,] dark, int w, int h, PointF approx) {
+            int cx = Math.Max(0, Math.Min(w - 1, (int)Math.Round(approx.X)));
+            int cy = Math.Max(0, Math.Min(h - 1, (int)Math.Round(approx.Y)));
+            if (!dark[cx, cy]) return approx;
+
+            int left = cx, right = cx, top = cy, bottom = cy;
+            while (left > 0 && dark[left - 1, cy]) left--;
+            while (right < w - 1 && dark[right + 1, cy]) right++;
+            while (top > 0 && dark[cx, top - 1]) top--;
+            while (bottom < h - 1 && dark[cx, bottom + 1]) bottom++;
+            return new PointF((left + right) / 2f, (top + bottom) / 2f);
+        }
+    }
+    public sealed class ScreenCaptureOverlay : Form {
+        private readonly Bitmap m_screenBmp;
+        private Point m_start;
+        private Rectangle m_selection;
+        private bool m_dragging;
+
+        private ScreenCaptureOverlay(Bitmap screenBmp, Rectangle virtualBounds) {
+            m_screenBmp = screenBmp;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = virtualBounds;
+            TopMost = true;
+            DoubleBuffered = true;
+            Cursor = Cursors.Cross;
+            KeyPreview = true;
+        }
+
+        [DllImport("gdi32.dll")]
+        private static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+
+        public static Bitmap CaptureRegion() {
+            Rectangle logicalBounds = SystemInformation.VirtualScreen;
+            float scaleX = 1f, scaleY = 1f;
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) {
+                IntPtr hdc = g.GetHdc();
+                int physW = GetDeviceCaps(hdc, 118);
+                int logW = GetDeviceCaps(hdc, 8);
+                int physH = GetDeviceCaps(hdc, 117);
+                int logH = GetDeviceCaps(hdc, 10);
+                g.ReleaseHdc(hdc);
+                if (logW > 0 && physW > 0) scaleX = (float)physW / logW;
+                if (logH > 0 && physH > 0) scaleY = (float)physH / logH;
+            }
+
+            int fullW = (int)Math.Round(logicalBounds.Width * scaleX);
+            int fullH = (int)Math.Round(logicalBounds.Height * scaleY);
+            int fullX = (int)Math.Round(logicalBounds.X * scaleX);
+            int fullY = (int)Math.Round(logicalBounds.Y * scaleY);
+
+            Bitmap fullScreen = new Bitmap(fullW, fullH);
+            using (Graphics g = Graphics.FromImage(fullScreen)) {
+                g.CopyFromScreen(fullX, fullY, 0, 0, new Size(fullW, fullH));
+            }
+
+            using (var overlay = new ScreenCaptureOverlay(fullScreen, logicalBounds)) {
+                if (overlay.ShowDialog() == DialogResult.OK) {
+                    Rectangle sel = overlay.m_selection;
+                    if (sel.Width > 5 && sel.Height > 5) {
+                        Rectangle physSel = new Rectangle(
+                            (int)Math.Round(sel.X * scaleX),
+                            (int)Math.Round(sel.Y * scaleY),
+                            (int)Math.Round(sel.Width * scaleX),
+                            (int)Math.Round(sel.Height * scaleY));
+
+                        Bitmap cropped = new Bitmap(physSel.Width, physSel.Height);
+                        using (Graphics g = Graphics.FromImage(cropped)) {
+                            g.DrawImage(fullScreen,
+                                new Rectangle(0, 0, cropped.Width, cropped.Height),
+                                physSel, GraphicsUnit.Pixel);
+                        }
+                        fullScreen.Dispose();
+                        return cropped;
+                    }
+                }
+            }
+
+            fullScreen.Dispose();
+            return null;
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e) {
+            if (e.KeyCode == Keys.Escape) { DialogResult = DialogResult.Cancel; Close(); }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e) {
+            if (e.Button == MouseButtons.Left) {
+                m_dragging = true;
+                m_start = e.Location;
+                m_selection = new Rectangle(e.Location, Size.Empty);
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e) {
+            if (m_dragging) {
+                int x = Math.Min(m_start.X, e.X);
+                int y = Math.Min(m_start.Y, e.Y);
+                int w = Math.Abs(m_start.X - e.X);
+                int h = Math.Abs(m_start.Y - e.Y);
+                m_selection = new Rectangle(x, y, w, h);
+                Invalidate();
+            }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e) {
+            if (m_dragging) { m_dragging = false; DialogResult = DialogResult.OK; Close(); }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e) {
+            e.Graphics.DrawImage(m_screenBmp, ClientRectangle);
+            using (Brush dim = new SolidBrush(Color.FromArgb(110, 0, 0, 0))) {
+                e.Graphics.FillRectangle(dim, ClientRectangle);
+            }
+            if (m_selection.Width > 0 && m_selection.Height > 0) {
+                float sx = (float)m_screenBmp.Width / ClientSize.Width;
+                float sy = (float)m_screenBmp.Height / ClientSize.Height;
+                Rectangle srcRect = new Rectangle(
+                    (int)Math.Round(m_selection.X * sx),
+                    (int)Math.Round(m_selection.Y * sy),
+                    (int)Math.Round(m_selection.Width * sx),
+                    (int)Math.Round(m_selection.Height * sy));
+
+                e.Graphics.DrawImage(m_screenBmp, m_selection, srcRect, GraphicsUnit.Pixel);
+                using (Pen border = new Pen(Color.LimeGreen, 2)) {
+                    e.Graphics.DrawRectangle(border, m_selection);
+                }
+            }
+        }
+    }
+}
+'@
+}
+
+function Invoke-VaultRekey {
+    param(
+        [Parameter(Mandatory)] [string]$CurrentPassword,
+        [Parameter(Mandatory)] [string]$NewPassword
+    )
+
+    if ($script:vaultMode -eq "File") {
+        [byte[]]$verifyKey = Get-DerivedKey -Password $CurrentPassword -Salt $script:vaultSalt
+        $diff = 0
+        for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($script:aesKey[$i] -bxor $verifyKey[$i]) }
+        [Array]::Clear($verifyKey, 0, $verifyKey.Length)
+        if ($diff -ne 0) { return $false }
+
+        $newSalt = New-Object byte[] 16
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        $rng.GetBytes($newSalt)
+        $rng.Dispose()
+        [byte[]]$newKey = Get-DerivedKey -Password $NewPassword -Salt $newSalt
+
+        foreach ($g in $script:vaultStore.groups) {
+            $g.name = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $g.name -Key $script:aesKey) -Key $newKey)
+        }
+        foreach ($e in $script:vaultStore.entries) {
+            $e.title = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.title -Key $script:aesKey) -Key $newKey)
+            $e.username = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.username -Key $script:aesKey) -Key $newKey)
+            $e.password = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.password -Key $script:aesKey) -Key $newKey)
+            $e.url = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.url -Key $script:aesKey) -Key $newKey)
+            $e.totp = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.totp -Key $script:aesKey) -Key $newKey)
+            $e.notes = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.notes -Key $script:aesKey) -Key $newKey)
+            foreach ($h in $e.history) {
+                $h.password = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $h.password -Key $script:aesKey) -Key $newKey)
+            }
+            foreach ($ef in $e.extra_fields) {
+                $ef.name = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $ef.name -Key $script:aesKey) -Key $newKey)
+                $ef.value = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $ef.value -Key $script:aesKey) -Key $newKey)
+            }
+            foreach ($att in $e.attachments) {
+                $att.name = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $att.name -Key $script:aesKey) -Key $newKey)
+                [byte[]]$rawB = Unprotect-BytesBox -Box $att.data -Key $script:aesKey
+                $att.data = (Protect-BytesBox -PlainBytes $rawB -Key $newKey)
+                if ($rawB.Length -gt 0) { [Array]::Clear($rawB, 0, $rawB.Length) }
+            }
+        }
+
+        Save-EncryptedBase64PfxFile -Cert $script:vaultCert -Password $NewPassword -AesKey $newKey -OutFile $CertPath
+        [Array]::Clear($script:aesKey, 0, $script:aesKey.Length)
+        $script:aesKey = $newKey
+        $script:vaultSalt = $newSalt
+        Save-EncryptedVaultFile
+
+        if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
+            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $NewPassword -OutPath $script:WhfbKeyPath
+        }
+        else {
+            Remove-WhfbWrappedKey -InPath $script:WhfbKeyPath
+        }
+        return $true
+    }
+	    # SQLite mode
+    $cmd = $script:conn.CreateCommand()
+    $cmd.CommandText = "SELECT salt, verifier, ver_iv FROM meta WHERE id = 1;"
+    $r = $cmd.ExecuteReader()
+    if (-not $r.Read()) { $r.Close(); return $false }
+    [byte[]]$curSalt = $r["salt"]; [byte[]]$curVer = $r["verifier"]; [byte[]]$curIv = $r["ver_iv"]
+    $r.Close()
+
+    [byte[]]$verifyKey = Get-DerivedKey -Password $CurrentPassword -Salt $curSalt
+    $verified = $false
+    try { if ((Unprotect-Secret -Cipher $curVer -IV $curIv -Key $verifyKey) -eq "VAULT_OK") { $verified = $true } } catch { }
+    [Array]::Clear($verifyKey, 0, $verifyKey.Length)
+    if (-not $verified) { return $false }
+
+    $newSalt = New-Object byte[] 16
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($newSalt)
+    $rng.Dispose()
+    [byte[]]$newKey = Get-DerivedKey -Password $NewPassword -Salt $newSalt
+    $newVerEnc = Protect-Secret -PlainText "VAULT_OK" -Key $newKey
+
+    $allEntries = @()
+    $readCmd = $script:conn.CreateCommand()
+    $readCmd.CommandText = "SELECT id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv FROM entries;"
+    $er = $readCmd.ExecuteReader()
+    while ($er.Read()) {
+        $allEntries += [PSCustomObject]@{
+            Id        = $er["id"]
+            PlainTit  = Unprotect-Secret -Cipher ([byte[]]$er["title"]) -IV ([byte[]]$er["title_iv"]) -Key $script:aesKey
+            PlainUsr  = Unprotect-Secret -Cipher ([byte[]]$er["username"]) -IV ([byte[]]$er["user_iv"]) -Key $script:aesKey
+            PlainPass = Unprotect-Secret -Cipher ([byte[]]$er["encrypted_password"]) -IV ([byte[]]$er["iv"]) -Key $script:aesKey
+            PlainUrl  = if ($er["url"] -is [DBNull] -or $er["url_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$er["url"]) -IV ([byte[]]$er["url_iv"]) -Key $script:aesKey }
+            PlainTotp = if ($er["totp_secret"] -is [DBNull] -or $er["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$er["totp_secret"]) -IV ([byte[]]$er["totp_iv"]) -Key $script:aesKey }
+            PlainNote = Unprotect-Secret -Cipher ([byte[]]$er["notes"]) -IV ([byte[]]$er["notes_iv"]) -Key $script:aesKey
+        }
+    }
+    $er.Close()
+
+    $allGroups = @()
+    $grpReadCmd = $script:conn.CreateCommand(); $grpReadCmd.CommandText = "SELECT id, name, name_iv FROM groups;"
+    $gr = $grpReadCmd.ExecuteReader()
+    while ($gr.Read()) { $allGroups += [PSCustomObject]@{ Id = $gr["id"]; PlainName = Unprotect-Secret -Cipher ([byte[]]$gr["name"]) -IV ([byte[]]$gr["name_iv"]) -Key $script:aesKey } }
+    $gr.Close()
+
+    $allHist = @()
+    $histReadCmd = $script:conn.CreateCommand(); $histReadCmd.CommandText = "SELECT id, encrypted_password, iv FROM password_history;"
+    $hr = $histReadCmd.ExecuteReader()
+    while ($hr.Read()) { $allHist += [PSCustomObject]@{ Id = $hr["id"]; PlainPass = Unprotect-Secret -Cipher ([byte[]]$hr["encrypted_password"]) -IV ([byte[]]$hr["iv"]) -Key $script:aesKey } }
+    $hr.Close()
+
+    $allFields = @()
+    $fldReadCmd = $script:conn.CreateCommand(); $fldReadCmd.CommandText = "SELECT id, field_name, name_iv, field_value, val_iv FROM entry_fields;"
+    $fr = $fldReadCmd.ExecuteReader()
+    while ($fr.Read()) { $allFields += [PSCustomObject]@{ Id = $fr["id"]; PlainName = Unprotect-Secret -Cipher ([byte[]]$fr["field_name"]) -IV ([byte[]]$fr["name_iv"]) -Key $script:aesKey; PlainVal = Unprotect-Secret -Cipher ([byte[]]$fr["field_value"]) -IV ([byte[]]$fr["val_iv"]) -Key $script:aesKey } }
+    $fr.Close()
+
+    $allAtts = @()
+    $attReadCmd = $script:conn.CreateCommand(); $attReadCmd.CommandText = "SELECT id, file_name, name_iv, file_data, data_iv FROM entry_attachments;"
+    $ar = $attReadCmd.ExecuteReader()
+    while ($ar.Read()) { $allAtts += [PSCustomObject]@{ Id = $ar["id"]; PlainName = Unprotect-Secret -Cipher ([byte[]]$ar["file_name"]) -IV ([byte[]]$ar["name_iv"]) -Key $script:aesKey; PlainData = Unprotect-Bytes -Cipher ([byte[]]$ar["file_data"]) -IV ([byte[]]$ar["data_iv"]) -Key $script:aesKey } }
+    $ar.Close()
+
+    $tx = $script:conn.BeginTransaction()
+    try {
+        foreach ($item in $allEntries) {
+            $encT = Protect-Secret -PlainText $item.PlainTit -Key $newKey; $encU = Protect-Secret -PlainText $item.PlainUsr -Key $newKey
+            $encP = Protect-Secret -PlainText $item.PlainPass -Key $newKey; $encUrl = Protect-Secret -PlainText $item.PlainUrl -Key $newKey
+            $encTotp = Protect-Secret -PlainText $item.PlainTotp -Key $newKey; $encN = Protect-Secret -PlainText $item.PlainNote -Key $newKey
+            $item.PlainTit = $null; $item.PlainUsr = $null; $item.PlainPass = $null; $item.PlainUrl = $null; $item.PlainTotp = $null; $item.PlainNote = $null
+            $updCmd = $script:conn.CreateCommand(); $updCmd.Transaction = $tx
+            $updCmd.CommandText = "UPDATE entries SET title=@t, title_iv=@tiv, username=@u, user_iv=@uiv, encrypted_password=@p, iv=@piv, url=@url, url_iv=@urliv, totp_secret=@totp, totp_iv=@totpiv, notes=@n, notes_iv=@niv WHERE id=@id;"
+            $updCmd.Parameters.AddWithValue("@t", $encT.Cipher) | Out-Null; $updCmd.Parameters.AddWithValue("@tiv", $encT.IV) | Out-Null
+            $updCmd.Parameters.AddWithValue("@u", $encU.Cipher) | Out-Null; $updCmd.Parameters.AddWithValue("@uiv", $encU.IV) | Out-Null
+            $updCmd.Parameters.AddWithValue("@p", $encP.Cipher) | Out-Null; $updCmd.Parameters.AddWithValue("@piv", $encP.IV) | Out-Null
+            $updCmd.Parameters.AddWithValue("@url", $encUrl.Cipher) | Out-Null; $updCmd.Parameters.AddWithValue("@urliv", $encUrl.IV) | Out-Null
+            $updCmd.Parameters.AddWithValue("@totp", $encTotp.Cipher) | Out-Null; $updCmd.Parameters.AddWithValue("@totpiv", $encTotp.IV) | Out-Null
+            $updCmd.Parameters.AddWithValue("@n", $encN.Cipher) | Out-Null; $updCmd.Parameters.AddWithValue("@niv", $encN.IV) | Out-Null
+            $updCmd.Parameters.AddWithValue("@id", $item.Id) | Out-Null
+            $updCmd.ExecuteNonQuery() | Out-Null
+        }
+        foreach ($gItem in $allGroups) {
+            $encG = Protect-Secret -PlainText $gItem.PlainName -Key $newKey; $gItem.PlainName = $null
+            $gUpdCmd = $script:conn.CreateCommand(); $gUpdCmd.Transaction = $tx
+            $gUpdCmd.CommandText = "UPDATE groups SET name=@n, name_iv=@niv WHERE id=@id;"
+            $gUpdCmd.Parameters.AddWithValue("@n", $encG.Cipher) | Out-Null; $gUpdCmd.Parameters.AddWithValue("@niv", $encG.IV) | Out-Null; $gUpdCmd.Parameters.AddWithValue("@id", $gItem.Id) | Out-Null
+            $gUpdCmd.ExecuteNonQuery() | Out-Null
+        }
+        foreach ($hItem in $allHist) {
+            $encH = Protect-Secret -PlainText $hItem.PlainPass -Key $newKey; $hItem.PlainPass = $null
+            $hUpdCmd = $script:conn.CreateCommand(); $hUpdCmd.Transaction = $tx
+            $hUpdCmd.CommandText = "UPDATE password_history SET encrypted_password=@p, iv=@iv WHERE id=@id;"
+            $hUpdCmd.Parameters.AddWithValue("@p", $encH.Cipher) | Out-Null; $hUpdCmd.Parameters.AddWithValue("@iv", $encH.IV) | Out-Null; $hUpdCmd.Parameters.AddWithValue("@id", $hItem.Id) | Out-Null
+            $hUpdCmd.ExecuteNonQuery() | Out-Null
+        }
+        foreach ($fItem in $allFields) {
+            $encFn = Protect-Secret -PlainText $fItem.PlainName -Key $newKey; $encFv = Protect-Secret -PlainText $fItem.PlainVal -Key $newKey
+            $fItem.PlainName = $null; $fItem.PlainVal = $null
+            $fUpdCmd = $script:conn.CreateCommand(); $fUpdCmd.Transaction = $tx
+            $fUpdCmd.CommandText = "UPDATE entry_fields SET field_name=@fn, name_iv=@niv, field_value=@fv, val_iv=@viv WHERE id=@id;"
+            $fUpdCmd.Parameters.AddWithValue("@fn", $encFn.Cipher) | Out-Null; $fUpdCmd.Parameters.AddWithValue("@niv", $encFn.IV) | Out-Null
+            $fUpdCmd.Parameters.AddWithValue("@fv", $encFv.Cipher) | Out-Null; $fUpdCmd.Parameters.AddWithValue("@viv", $encFv.IV) | Out-Null; $fUpdCmd.Parameters.AddWithValue("@id", $fItem.Id) | Out-Null
+            $fUpdCmd.ExecuteNonQuery() | Out-Null
+        }
+        foreach ($aItem in $allAtts) {
+            $encAn = Protect-Secret -PlainText $aItem.PlainName -Key $newKey; $encAd = Protect-Bytes -PlainBytes $aItem.PlainData -Key $newKey
+            $aItem.PlainName = $null; if ($null -ne $aItem.PlainData) { [Array]::Clear($aItem.PlainData, 0, $aItem.PlainData.Length); $aItem.PlainData = $null }
+            $aUpdCmd = $script:conn.CreateCommand(); $aUpdCmd.Transaction = $tx
+            $aUpdCmd.CommandText = "UPDATE entry_attachments SET file_name=@fn, name_iv=@niv, file_data=@fd, data_iv=@div WHERE id=@id;"
+            $aUpdCmd.Parameters.AddWithValue("@fn", $encAn.Cipher) | Out-Null; $aUpdCmd.Parameters.AddWithValue("@niv", $encAn.IV) | Out-Null
+            $aUpdCmd.Parameters.AddWithValue("@fd", $encAd.Cipher) | Out-Null; $aUpdCmd.Parameters.AddWithValue("@div", $encAd.IV) | Out-Null; $aUpdCmd.Parameters.AddWithValue("@id", $aItem.Id) | Out-Null
+            $aUpdCmd.ExecuteNonQuery() | Out-Null
+        }
+
+        $metaCmd = $script:conn.CreateCommand(); $metaCmd.Transaction = $tx
+        $metaCmd.CommandText = "UPDATE meta SET salt=@salt, verifier=@ver, ver_iv=@iv WHERE id=1;"
+        $metaCmd.Parameters.AddWithValue("@salt", $newSalt) | Out-Null; $metaCmd.Parameters.AddWithValue("@ver", $newVerEnc.Cipher) | Out-Null; $metaCmd.Parameters.AddWithValue("@iv", $newVerEnc.IV) | Out-Null
+        $metaCmd.ExecuteNonQuery() | Out-Null
+
+        Save-EncryptedBase64PfxFile -Cert $script:vaultCert -Password $NewPassword -AesKey $newKey -OutFile $CertPath
+        $tx.Commit()
+
+        [Array]::Clear($script:aesKey, 0, $script:aesKey.Length)
+        $script:aesKey = $newKey
+
+        if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
+            Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $NewPassword -OutPath $script:WhfbKeyPath
+        }
+		else {
+			Remove-WhfbWrappedKey -InPath $script:WhfbKeyPath
+		}
+			$vacCmd = $script:conn.CreateCommand(); $vacCmd.CommandText = "VACUUM;"; $vacCmd.ExecuteNonQuery() | Out-Null
+			return $true
+		}
+	catch {
+		$tx.Rollback()
+		[Array]::Clear($newKey, 0, $newKey.Length)
+		throw
+	}
+}
+
+function Show-TotpQrDialog {
+    param([string]$Title, [string]$Account, [string]$RawSecret)
+    if ([string]::IsNullOrWhiteSpace($RawSecret)) { return }
+
+    $uri = if ($RawSecret.Trim() -match '^otpauth://') {
+        $RawSecret.Trim()
+    }
+    else {
+        $cleanSec = ($RawSecret.ToUpper() -replace '[^A-Z2-7]', '')
+        $lbl = [Uri]::EscapeDataString($(if ($Account) { $Account } else { $Title }))
+        $iss = [Uri]::EscapeDataString($(if ($Title) { $Title } else { "MiniPass" }))
+        "otpauth://totp/${iss}:${lbl}?secret=${cleanSec}&issuer=${iss}"
+    }
+
+    try { $qrBmp = [MiniPass.QrEncoder]::Render($uri, 6) }
+    catch {
+        [System.Windows.Forms.MessageBox]::Show("Unable to render QR code: $($PSItem.Exception.Message)", "2FA QR Error", "OK", "Warning") | Out-Null
+        return
+    }
+
+    $t = Get-Theme
+    $qf = New-Object System.Windows.Forms.Form
+    $qf.Text = "2FA Setup QR Code - $Title"
+    $qf.Size = New-Object System.Drawing.Size(340, 395)
+    $qf.StartPosition = "CenterParent"
+    $qf.FormBorderStyle = "FixedDialog"
+    $qf.MaximizeBox = $false; $qf.MinimizeBox = $false
+    $qf.BackColor = $t.Bg; $qf.ForeColor = $t.Text; $qf.Font = $uiFont
+
+    $pic = New-Object System.Windows.Forms.PictureBox
+    $pic.Location = "35,20"; $pic.Size = "254,254"
+    $pic.SizeMode = "Zoom"; $pic.Image = $qrBmp
+    $qf.Controls.Add($pic)
+
+    $lblHint = New-Object System.Windows.Forms.Label
+    $lblHint.Text = "Scan with Google / Microsoft Authenticator`n(Generated 100% offline in memory)"
+    $lblHint.Location = "16,282"; $lblHint.Size = "292,34"
+    $lblHint.TextAlign = "MiddleCenter"; $lblHint.Font = $uiSmallFont; $lblHint.ForeColor = $t.Muted
+    $qf.Controls.Add($lblHint)
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = "Close"; $btnClose.Location = "120,322"; $btnClose.Size = "84,30"; $btnClose.DialogResult = "Cancel"
+    Style-DialogButton -Btn $btnClose -Role "Primary"
+    $qf.Controls.Add($btnClose); $qf.CancelButton = $btnClose
+
+    [void]$qf.ShowDialog()
+    $qrBmp.Dispose()
+    $qf.Dispose()
+}
+
 $showTotpPopupAction = {
     if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
     if ($grid.SelectedRows.Count -eq 0) { return }
@@ -5172,10 +7256,7 @@ $copyUrlAction = {
         }
         else {
             [System.Windows.Forms.Clipboard]::SetText($urlVal)
-            $statusLabel.Text = "Copied URL for '$title' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied URL for '$title'"
         }
         $urlVal = $null
         return
@@ -5191,10 +7272,7 @@ $copyUrlAction = {
         }
         else {
             [System.Windows.Forms.Clipboard]::SetText($urlVal)
-            $statusLabel.Text = "Copied URL for '$title' (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied URL for '$title'"
         }
         $urlVal = $null
     }
@@ -5342,7 +7420,6 @@ $restoreEntryAction = {
     Update-Grid -Filter $txtSearch.Text
     $statusLabel.Text = "Restored '$title' from Recycle Bin."
 }
-
 $emptyRecycleBinAction = {
     $trashIds = New-Object System.Collections.Generic.List[int]
     if ($script:vaultMode -eq "File") {
@@ -5406,6 +7483,7 @@ $switchVaultAction = {
     $baseName = [System.IO.Path]::GetFileNameWithoutExtension($picked)
     $parentDir = Split-Path -Path $picked -Parent
     $script:CertPath = Join-Path (Join-Path $parentDir "certs") "${baseName}_cert.pfx.b64"
+	$script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
     $newIsNew = Initialize-VaultDatabase -TargetVaultPath $VaultPath
     $script:aesKey = $null
     $script:vaultCert = $null
@@ -5425,6 +7503,7 @@ $switchVaultAction = {
     else {
         $script:VaultPath = $prevVault
         $script:CertPath = $prevCert
+		$script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
         $script:vaultMode = $prevMode
         if ($prevMode -eq "SQLite") {
             $null = Initialize-VaultDatabase -TargetVaultPath $VaultPath
@@ -5453,108 +7532,125 @@ $migrateS3dbToVaultAction = {
     $sfd.Title = "Save Migrated Encrypted File Vault (.vault)"
     $sfd.Filter = "Encrypted File Vault (*.vault)|*.vault"
     $sfd.FileName = "$([System.IO.Path]::GetFileNameWithoutExtension($ofd.FileName)).vault"
-    if ($sfd.ShowDialog() -ne "OK") { return }
+    if ($sfd.ShowDialog() -ne "OK") { $srcPass = $null; return }
 
     $srcConn = New-Object System.Data.SQLite.SQLiteConnection("Data Source=$($ofd.FileName);Version=3;Pooling=False;")
+    [byte[]]$srcKey = $null
+    [byte[]]$newKey = $null
+    $activeReader = $null
+
     try {
         $srcConn.Open()
         $mCmd = $srcConn.CreateCommand()
         $mCmd.CommandText = "SELECT salt, verifier, ver_iv FROM meta WHERE id = 1;"
-        $mr = $mCmd.ExecuteReader()
-        if (-not $mr.Read()) { throw "Invalid SQLite vault metadata." }
-        [byte[]]$srcSalt = $mr["salt"]
-        [byte[]]$srcVer = $mr["verifier"]
-        [byte[]]$srcIv = $mr["ver_iv"]
-        $mr.Close()
+        $activeReader = $mCmd.ExecuteReader()
+        if (-not $activeReader.Read()) { throw "Invalid SQLite vault metadata." }
+        [byte[]]$srcSalt = $activeReader["salt"]
+        [byte[]]$srcVer = $activeReader["verifier"]
+        [byte[]]$srcIv = $activeReader["ver_iv"]
+        $activeReader.Close(); $activeReader = $null
 
-        [byte[]]$srcKey = Get-DerivedKey -Password $srcPass -Salt $srcSalt
+        $srcKey = Get-DerivedKey -Password $srcPass -Salt $srcSalt
         if ((Unprotect-Secret -Cipher $srcVer -IV $srcIv -Key $srcKey) -ne "VAULT_OK") {
             throw "Incorrect Master Password for source .s3db vault."
         }
 
         $newSalt = New-Object byte[] 16
-        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($newSalt)
-        [byte[]]$newKey = Get-DerivedKey -Password $srcPass -Salt $newSalt
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        $rng.GetBytes($newSalt); $rng.Dispose()
+        $newKey = Get-DerivedKey -Password $srcPass -Salt $newSalt
 
         $grpList = New-Object System.Collections.Generic.List[object]
         $maxGid = 0
         $gCmd = $srcConn.CreateCommand()
         $gCmd.CommandText = "SELECT id, parent_id, name, name_iv, COALESCE(sort_order, id) AS sort_order FROM groups;"
-        $gr = $gCmd.ExecuteReader()
-        while ($gr.Read()) {
-            $gid = [int]$gr["id"]
+        $activeReader = $gCmd.ExecuteReader()
+        while ($activeReader.Read()) {
+            $gid = [int]$activeReader["id"]
             if ($gid -gt $maxGid) { $maxGid = $gid }
-            $plainName = Unprotect-Secret -Cipher ([byte[]]$gr["name"]) -IV ([byte[]]$gr["name_iv"]) -Key $srcKey
+            $plainName = Unprotect-Secret -Cipher ([byte[]]$activeReader["name"]) -IV ([byte[]]$activeReader["name_iv"]) -Key $srcKey
             $grpList.Add([PSCustomObject]@{
                     id         = $gid
-                    parent_id  = if ($gr["parent_id"] -is [DBNull]) { $null } else { [int]$gr["parent_id"] }
+                    parent_id  = if ($activeReader["parent_id"] -is [DBNull]) { $null } else { [int]$activeReader["parent_id"] }
                     name       = (Protect-FieldBox -PlainText $plainName -Key $newKey)
-                    sort_order = [int]$gr["sort_order"]
+                    sort_order = [int]$activeReader["sort_order"]
                 })
         }
-        $gr.Close()
+        $activeReader.Close(); $activeReader = $null
         $histMap = @{}; $fldMap = @{}; $attMap = @{}
         $hCmd = $srcConn.CreateCommand(); $hCmd.CommandText = "SELECT entry_id, encrypted_password, iv, changed_at FROM password_history ORDER BY id ASC;"
-        $hr = $hCmd.ExecuteReader()
-        while ($hr.Read()) {
-            $eid = [int]$hr["entry_id"]
+        $activeReader = $hCmd.ExecuteReader()
+        while ($activeReader.Read()) {
+            $eid = [int]$activeReader["entry_id"]
             if (-not $histMap.ContainsKey($eid)) { $histMap[$eid] = New-Object System.Collections.Generic.List[object] }
-            $pOld = Unprotect-Secret -Cipher ([byte[]]$hr["encrypted_password"]) -IV ([byte[]]$hr["iv"]) -Key $srcKey
-            $histMap[$eid].Add([PSCustomObject]@{ password = (Protect-FieldBox -PlainText $pOld -Key $newKey); changed_at = [string]$hr["changed_at"] })
+            $pOld = Unprotect-Secret -Cipher ([byte[]]$activeReader["encrypted_password"]) -IV ([byte[]]$activeReader["iv"]) -Key $srcKey
+            $histMap[$eid].Add([PSCustomObject]@{ password = (Protect-FieldBox -PlainText $pOld -Key $newKey); changed_at = [string]$activeReader["changed_at"] })
+            $pOld = $null
         }
-        $hr.Close()
+        $activeReader.Close(); $activeReader = $null
+
         $fCmd = $srcConn.CreateCommand(); $fCmd.CommandText = "SELECT entry_id, field_name, name_iv, field_value, val_iv FROM entry_fields ORDER BY id ASC;"
-        $fr = $fCmd.ExecuteReader()
-        while ($fr.Read()) {
-            $eid = [int]$fr["entry_id"]
+        $activeReader = $fCmd.ExecuteReader()
+        while ($activeReader.Read()) {
+            $eid = [int]$activeReader["entry_id"]
             if (-not $fldMap.ContainsKey($eid)) { $fldMap[$eid] = New-Object System.Collections.Generic.List[object] }
-            $fn = Unprotect-Secret -Cipher ([byte[]]$fr["field_name"]) -IV ([byte[]]$fr["name_iv"]) -Key $srcKey
-            $fv = Unprotect-Secret -Cipher ([byte[]]$fr["field_value"]) -IV ([byte[]]$fr["val_iv"]) -Key $srcKey
+            $fn = Unprotect-Secret -Cipher ([byte[]]$activeReader["field_name"]) -IV ([byte[]]$activeReader["name_iv"]) -Key $srcKey
+            $fv = Unprotect-Secret -Cipher ([byte[]]$activeReader["field_value"]) -IV ([byte[]]$activeReader["val_iv"]) -Key $srcKey
             $fldMap[$eid].Add([PSCustomObject]@{ name = (Protect-FieldBox -PlainText $fn -Key $newKey); value = (Protect-FieldBox -PlainText $fv -Key $newKey) })
+            $fv = $null
         }
-        $fr.Close()
+        $activeReader.Close(); $activeReader = $null
+
         $aCmd = $srcConn.CreateCommand(); $aCmd.CommandText = "SELECT entry_id, file_name, name_iv, file_data, data_iv FROM entry_attachments ORDER BY id ASC;"
-        $ar = $aCmd.ExecuteReader()
-        while ($ar.Read()) {
-            $eid = [int]$ar["entry_id"]
+        $activeReader = $aCmd.ExecuteReader()
+        while ($activeReader.Read()) {
+            $eid = [int]$activeReader["entry_id"]
             if (-not $attMap.ContainsKey($eid)) { $attMap[$eid] = New-Object System.Collections.Generic.List[object] }
-            $an = Unprotect-Secret -Cipher ([byte[]]$ar["file_name"]) -IV ([byte[]]$ar["name_iv"]) -Key $srcKey
-            [byte[]]$ab = Unprotect-Bytes -Cipher ([byte[]]$ar["file_data"]) -IV ([byte[]]$ar["data_iv"]) -Key $srcKey
-            $attMap[$eid].Add([PSCustomObject]@{ name = (Protect-FieldBox -PlainText $an -Key $newKey); data = (Protect-BytesBox -PlainBytes $ab -Key $newKey) })
+            $an = Unprotect-Secret -Cipher ([byte[]]$activeReader["file_name"]) -IV ([byte[]]$activeReader["name_iv"]) -Key $srcKey
+            [byte[]]$ab = Unprotect-Bytes -Cipher ([byte[]]$activeReader["file_data"]) -IV ([byte[]]$activeReader["data_iv"]) -Key $srcKey
+            try {
+                $attMap[$eid].Add([PSCustomObject]@{ name = (Protect-FieldBox -PlainText $an -Key $newKey); data = (Protect-BytesBox -PlainBytes $ab -Key $newKey) })
+            }
+            finally {
+                if ($ab.Length -gt 0) { [Array]::Clear($ab, 0, $ab.Length) }
+            }
         }
-        $ar.Close()
+        $activeReader.Close(); $activeReader = $null
+
         $entList = New-Object System.Collections.Generic.List[object]
         $maxEid = 0
         $eCmd = $srcConn.CreateCommand()
         $eCmd.CommandText = "SELECT id, group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv, updated_at, COALESCE(is_pinned, 0) AS is_pinned, deleted_at FROM entries;"
-        $er = $eCmd.ExecuteReader()
-        while ($er.Read()) {
-            $eid = [int]$er["id"]
+        $activeReader = $eCmd.ExecuteReader()
+        while ($activeReader.Read()) {
+            $eid = [int]$activeReader["id"]
             if ($eid -gt $maxEid) { $maxEid = $eid }
-            $pTit = Unprotect-Secret -Cipher ([byte[]]$er["title"]) -IV ([byte[]]$er["title_iv"]) -Key $srcKey
-            $pUsr = Unprotect-Secret -Cipher ([byte[]]$er["username"]) -IV ([byte[]]$er["user_iv"]) -Key $srcKey
-            $pPwd = Unprotect-Secret -Cipher ([byte[]]$er["encrypted_password"]) -IV ([byte[]]$er["iv"]) -Key $srcKey
-            $pUrl = if ($er["url"] -is [DBNull] -or $er["url_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$er["url"]) -IV ([byte[]]$er["url_iv"]) -Key $srcKey }
-            $pOtp = if ($er["totp_secret"] -is [DBNull] -or $er["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$er["totp_secret"]) -IV ([byte[]]$er["totp_iv"]) -Key $srcKey }
-            $pNot = Unprotect-Secret -Cipher ([byte[]]$er["notes"]) -IV ([byte[]]$er["notes_iv"]) -Key $srcKey
+            $pTit = Unprotect-Secret -Cipher ([byte[]]$activeReader["title"]) -IV ([byte[]]$activeReader["title_iv"]) -Key $srcKey
+            $pUsr = Unprotect-Secret -Cipher ([byte[]]$activeReader["username"]) -IV ([byte[]]$activeReader["user_iv"]) -Key $srcKey
+            $pPwd = Unprotect-Secret -Cipher ([byte[]]$activeReader["encrypted_password"]) -IV ([byte[]]$activeReader["iv"]) -Key $srcKey
+            $pUrl = if ($activeReader["url"] -is [DBNull] -or $activeReader["url_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$activeReader["url"]) -IV ([byte[]]$activeReader["url_iv"]) -Key $srcKey }
+            $pOtp = if ($activeReader["totp_secret"] -is [DBNull] -or $activeReader["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$activeReader["totp_secret"]) -IV ([byte[]]$activeReader["totp_iv"]) -Key $srcKey }
+            $pNot = Unprotect-Secret -Cipher ([byte[]]$activeReader["notes"]) -IV ([byte[]]$activeReader["notes_iv"]) -Key $srcKey
             $entList.Add([PSCustomObject]@{
                     id           = $eid
-                    group_id     = if ($er["group_id"] -is [DBNull]) { $null } else { [int]$er["group_id"] }
+                    group_id     = if ($activeReader["group_id"] -is [DBNull]) { $null } else { [int]$activeReader["group_id"] }
                     title        = (Protect-FieldBox -PlainText $pTit -Key $newKey)
                     username     = (Protect-FieldBox -PlainText $pUsr -Key $newKey)
                     password     = (Protect-FieldBox -PlainText $pPwd -Key $newKey)
                     url          = (Protect-FieldBox -PlainText $pUrl -Key $newKey)
                     totp         = (Protect-FieldBox -PlainText $pOtp -Key $newKey)
                     notes        = (Protect-FieldBox -PlainText $pNot -Key $newKey)
-                    updated_at   = [string]$er["updated_at"]
-                    is_pinned    = [int]$er["is_pinned"]
-                    deleted_at   = if ($er["deleted_at"] -is [DBNull]) { $null } else { [string]$er["deleted_at"] }
+                    updated_at   = [string]$activeReader["updated_at"]
+                    is_pinned    = [int]$activeReader["is_pinned"]
+                    deleted_at   = if ($activeReader["deleted_at"] -is [DBNull]) { $null } else { [string]$activeReader["deleted_at"] }
                     history      = if ($histMap.ContainsKey($eid)) { @($histMap[$eid]) } else { @() }
                     extra_fields = if ($fldMap.ContainsKey($eid)) { @($fldMap[$eid]) } else { @() }
                     attachments  = if ($attMap.ContainsKey($eid)) { @($attMap[$eid]) } else { @() }
                 })
+            $pUsr = $null; $pPwd = $null; $pOtp = $null; $pNot = $null
         }
-        $er.Close()
+        $activeReader.Close(); $activeReader = $null
+
         $migratedStore = [PSCustomObject]@{
             nextGroupId = ($maxGid + 1)
             nextEntryId = ($maxEid + 1)
@@ -5562,10 +7658,9 @@ $migrateS3dbToVaultAction = {
             entries     = $entList
         }
         Write-DualEncryptedVaultFile -TargetPath $sfd.FileName -StoreObj $migratedStore -Key $newKey -Salt $newSalt
-        [Array]::Clear($srcKey, 0, $srcKey.Length)
-        [Array]::Clear($newKey, 0, $newKey.Length)
+
         $openNow = [System.Windows.Forms.MessageBox]::Show(
-            "Migrated $($entList.Count) entries and $($grpList.Count) groups to:n$($sfd.FileName)n`nSwitch to the new .vault file now?",
+            "Migrated $($entList.Count) entries and $($grpList.Count) groups to:`n$($sfd.FileName)`n`nSwitch to the new .vault file now?",
             "Migration Complete",
             "YesNo",
             "Information"
@@ -5575,9 +7670,13 @@ $migrateS3dbToVaultAction = {
             $baseName = [System.IO.Path]::GetFileNameWithoutExtension($sfd.FileName)
             $parentDir = Split-Path -Path $sfd.FileName -Parent
             $script:CertPath = Join-Path (Join-Path $parentDir "certs") "${baseName}_cert.pfx.b64"
+            $script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
             $null = Initialize-VaultDatabase -TargetVaultPath $VaultPath
             $null = Open-EncryptedVaultFile -TargetPath $VaultPath -Password $srcPass
             $script:vaultCert = New-AndSaveEncryptedPfx -Password $srcPass -AesKey $script:aesKey -OutFile $CertPath
+            if ($script:EnableWhfb -and (Test-WindowsHelloAvailable)) {
+                Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $srcPass -OutPath $script:WhfbKeyPath
+            }
             Save-AppConfig
             $mainForm.Text = "MiniPass Vault - $VaultPath"
             $lblVaultBadge.Text = "$(Split-Path $VaultPath -Leaf)"
@@ -5591,42 +7690,75 @@ $migrateS3dbToVaultAction = {
         [System.Windows.Forms.MessageBox]::Show("Migration failed: $($PSItem.Exception.Message)", "Migration Error", "OK", "Error") | Out-Null
     }
     finally {
-        if ($srcConn) { $srcConn.Close(); $srcConn.Dispose() }
+        $srcPass = $null
+        if ($null -ne $srcKey) { [Array]::Clear($srcKey, 0, $srcKey.Length); $srcKey = $null }
+        if ($null -ne $newKey) { [Array]::Clear($newKey, 0, $newKey.Length); $newKey = $null }
+        if ($null -ne $activeReader) { try { $activeReader.Close() } catch { } }
+        if ($srcConn) { try { $srcConn.Close(); $srcConn.Dispose() } catch { } }
         if ($script:sqliteLoaded) { [System.Data.SQLite.SQLiteConnection]::ClearAllPools() }
+        [System.GC]::Collect()
     }
 }
-$grid.Add_CellMouseDown({
-        param($sender, $e)
-        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right -and $e.RowIndex -ge 0) {
-            $grid.ClearSelection()
-            $grid.Rows.Item($e.RowIndex).Selected = $true
-            $grid.CurrentCell = $grid.Rows.Item($e.RowIndex).Cells.Item(0)
-        }
-    })
+
 $gridMenu.Add_Opening({
         param($sender, $e)
-        if ($grid.SelectedRows.Count -eq 0) {
-            $e.Cancel = $true
+        $inTrash = ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3)
+        $selCount = $grid.SelectedRows.Count
+
+        foreach ($item in $gridMenu.Items) {
+            $item.Visible = $false
+        }
+
+        if ($selCount -eq 0) {
+            if ($inTrash) {
+                $e.Cancel = $true
+                return
+            }
+            $miGridAdd.Visible = $true
+            $gridMenu.PerformLayout()
             return
         }
-        $inTrash = ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3)
 
-        $miGridView.Visible = -not $inTrash
-        $miGridEdit.Visible = -not $inTrash
-        $miGridPin.Visible = -not $inTrash
-        $miGridDup.Visible = -not $inTrash
-        $miGridSep1.Visible = -not $inTrash
-        $miGridCopyUser.Visible = -not $inTrash
-        $miGridCopyPass.Visible = -not $inTrash
-        $miGridCopyTotp.Visible = -not $inTrash
-        $miGridShowTotp.Visible = -not $inTrash
-        $miGridCopyUrl.Visible = -not $inTrash
-        $miGridOpenUrl.Visible = -not $inTrash
-        $miGridSep2.Visible = -not $inTrash
+        if ($selCount -gt 1) {
+            $miGridAdd.Visible         = (-not $inTrash)
+            $miGridBulkStar.Visible    = (-not $inTrash)
+            $miGridBulkUnstar.Visible  = (-not $inTrash)
+            $miGridBulkRestore.Visible = $inTrash
+            $miGridBulkRestore.Text    = "Bulk Restore ($selCount Selected)"
+            $miGridBulkMove.Visible    = $true
+            $miGridBulkDel.Visible     = $true
+            $miGridBulkDel.Text        = if ($inTrash) { "Delete Permanently ($selCount Selected)" } else { "Move to Recycle Bin ($selCount Selected)" }
+            $gridMenu.PerformLayout()
+            return
+        }
 
-        $miGridRestore.Visible = $inTrash
-        $miGridDelete.Text = if ($inTrash) { "Delete Permanently" } else { "Move to Recycle Bin" }
+        if ($inTrash) {
+            $miGridRestore.Visible = $true
+            $miGridSep2.Visible    = $true
+            $miGridDelete.Visible  = $true
+            $miGridDelete.Text     = "Delete Permanently"
+            $gridMenu.PerformLayout()
+            return
+        }
+
+        $miGridAdd.Visible      = $true
+        $miGridView.Visible     = $true
+        $miGridEdit.Visible     = $true
+        $miGridPin.Visible      = $true
+        $miGridDup.Visible      = $true
+        $miGridSep1.Visible     = $true
+        $miGridCopyUser.Visible = $true
+        $miGridCopyPass.Visible = $true
+        $miGridCopyTotp.Visible = $true
+        $miGridShowTotp.Visible = $true
+        $miGridCopyUrl.Visible  = $true
+        $miGridOpenUrl.Visible  = $true
+        $miGridSep2.Visible     = $true
+        $miGridDelete.Visible   = $true
+        $miGridDelete.Text      = "Move to Recycle Bin"
+        $gridMenu.PerformLayout()
     })
+
 
 $miGridEdit.Add_Click($editSelectedEntryAction)
 $miGridDup.Add_Click($duplicateEntryAction)
@@ -5957,22 +8089,25 @@ function Show-UserGuideDialog {
     $shortcuts = @(
         @("Ctrl + N", "Create a new password entry"),
         @("Ctrl + Shift + N", "Create a brand-new encrypted vault (.vault or .s3db)"),
-        @("Space / F3", "Open Quick View (read-only preview with live 2FA, extra fields & attachments)"),
+        @("Space / F3", "Open Quick View (read-only preview with live 2FA, QR code, extra fields & attachments)"),
         @("Ctrl + E", "Edit the selected entry"),
         @("Ctrl + D", "Duplicate the selected entry (clones extra fields, attachments & favorite state)"),
         @("Ctrl + P", "Add or remove entry from ★ Favorite (or click the ★ column)"),
-        @("Ctrl + C", "Copy Password to clipboard (auto-clears)"),
-        @("Ctrl + B", "Copy Username to clipboard (auto-clears)"),
+        @("Ctrl + A", "Select all visible entries in the grid for bulk actions"),
+        @("Ctrl + C", "Copy Password to clipboard (with live 1s countdown)"),
+        @("Ctrl + B", "Copy Username to clipboard (with live 1s countdown)"),
         @("Ctrl + T", "Copy current 2FA code to clipboard (or click 2FA code at bottom)"),
         @("Ctrl + Shift + T", "Open always-on-top Live 2FA Authenticator pop-up"),
         @("Ctrl + U", "Copy URL to clipboard"),
         @("Ctrl + Shift + U", "Open URL in your default web browser"),
         @("Ctrl + G", "Open Bulk Password Generator (1 - 100 passwords)"),
         @("Alt + Up / Down", "Move selected group up or down within its parent folder"),
-        @("Delete", "Move selected entry to 🗑 Recycle Bin (or delete permanently in Trash)"),
+        @("Delete", "Move selected entry (or all selected entries) to 🗑 Recycle Bin, or delete permanently in Trash"),
         @("Ctrl + O", "Switch or open another .vault or .s3db vault"),
         @("Ctrl + L", "Lock the vault immediately"),
         @("Ctrl + M", "Minimize to System Tray & Lock immediately"),
+		@("Ctrl + F", "Focus the search box and highlight existing text"),
+        @("Esc (in Search)", "Clear the search filter and return focus to the entry grid"),
         @("F1", "Open this User Guide")
     )
     foreach ($sc in $shortcuts) {
@@ -6000,12 +8135,20 @@ DUAL VAULT FORMATS (.vault & .s3db)
 GROUPS, FAVORITES & SMART FILTERS
 • ★ Favorite: Click the ★ column or press Ctrl+P to star entries. Favorite entries float to the top of every view and appear together under '★ Favorite'.
 • Smart Filters: Expand '🔍 Smart Filters' in the sidebar to audit '🔐 2FA Enabled', '⚠ Weak / Reused', '⏳ Old Passwords', and '📂 Unassigned' entries.
-• Entry Drag & Drop: Drag any entry onto a folder to move it, onto '★ Favorite' to star it, or onto '🗑 Recycle Bin' to soft-delete it.
 • Custom Group Order: Drag any group onto a sibling to reorder it, hold Ctrl + Drag to nest it inside the target group, or press Alt + Up / Down (also available in right-click menu).
 
-RECYCLE BIN & AUTO-PURGE
-• Deleted entries move to '🗑 Recycle Bin' with their Favorite star preserved. Right-click any trashed entry to 'Restore Entry' or 'Delete Permanently', or right-click '🗑 Recycle Bin' to 'Empty Recycle Bin'.
-• Entries older than TrashRetentionDays (default 30 days) are purged automatically on unlock.
+MULTI-SELECT, BULK ACTIONS & CUSTOM COLUMNS
+• Multi-Select & Drag-and-Drop: Use Ctrl+Click, Shift+Click, or Ctrl+A to select multiple entries, then drag the selection onto any folder, '★ Favorite', '📂 Unassigned', or '🗑 Recycle Bin' (with a live item count shown in the status bar).
+• Bulk Context Menu: Right-click multiple selected rows to bulk-favorite, bulk-unfavorite, bulk-move, bulk-restore from Trash, or bulk-delete.
+• Custom Columns: Use View -> Columns to toggle optional grid columns on or off (saved automatically in keepass.config.json) or click 'Reset to Default'.
+
+OFFLINE 2FA QR GENERATOR & LIVE COUNTDOWN
+• Click the 'QR' button inside Quick View or Edit Entry to generate a scannable otpauth:// QR code 100% offline in memory.
+• Copying any credential displays a live 1-second auto-clear countdown in the status bar.
+
+RECYCLE BIN, TUNEUP & AUTO-PURGE
+• Deleted entries move to '🗑 Recycle Bin' with their Favorite star preserved. Entries older than TrashRetentionDays (default 30 days) are purged automatically on unlock.
+• Run Tools -> Compact & Purge Vault (Tuneup) to purge expired trash, repair orphaned links or circular group loops, auto-restore a missing certificate file, compact the vault, and export a health report.
 "@
     $tabFeatures.Controls.Add($txtFeatures)
 
@@ -6027,10 +8170,10 @@ ENCRYPTION & VAULT STORAGE
 
 SYSTEM TRAY LOCK VS. REGULAR MINIMIZE
 • Clicking 'Tray' (or pressing Ctrl+M) wipes encryption keys and decrypted data from memory, locks the vault, and hides the window to the system tray padlock icon.
-• When MinimizeToTray is enabled (default), clicking the window's 'X' close button also locks and hides the vault to the system tray; use File -> Exit or right-click the tray icon -> Exit to close the application completely.
+• When MinimizeToTray is enabled (default), minimizing the window also locks and hides the vault to the system tray; enable MinimizeAfterCopy in Settings to minimize to the taskbar without locking after copying credentials.
 
 PORTABLE CONFIGURATION (keepass.config.json)
-• Open Tools -> Settings to customize IdleLockMinutes, ClipboardSeconds, PasswordExpiryDays, TrashRetentionDays, MaxHistoryPerEntry, DefaultPasswordLength, DoubleClickAction, IsDarkTheme, and portable relative file paths.
+• Open Tools -> Settings to customize IdleLockMinutes, ClipboardSeconds, PasswordExpiryDays, TrashRetentionDays, MaxHistoryPerEntry, DefaultPasswordLength, DoubleClickAction, MinimizeAfterCopy, IsDarkTheme, and portable relative file paths.
 "@
     $tabSecurity.Controls.Add($txtSecurity)
 
@@ -6046,7 +8189,6 @@ PORTABLE CONFIGURATION (keepass.config.json)
     [void]$guideForm.ShowDialog()
     $guideForm.Dispose()
 }
-
 function Show-AboutDialog {
     $t = Get-Theme
 
@@ -6286,10 +8428,7 @@ function Show-PasswordGeneratorDialog {
         $selItem = $lvGen.SelectedItems.Item(0)
         $pw = $selItem.SubItems.Item(1).Text
         [System.Windows.Forms.Clipboard]::SetText($pw)
-        $statusLabel.Text = "Copied generated password #$($selItem.Text) (clears in ${ClipboardSecs}s)..."
-        $clipTimer.Stop()
-        $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-        $clipTimer.Start()
+        Start-ClipboardCountdown -MessagePrefix "Copied generated password #$($selItem.Text)"
     }
     $saveAsEntryAction = {
         if ($lvGen.SelectedItems.Count -eq 0) {
@@ -6298,7 +8437,12 @@ function Show-PasswordGeneratorDialog {
         }
         $chosenPw = $lvGen.SelectedItems.Item(0).SubItems.Item(1).Text
         $genForm.Close()
-        Show-EntryDialog -EntryId $null -DefaultGroupId $script:selectedGroupId -InitialPassword $chosenPw
+        try {
+            Show-EntryDialog -EntryId $null -DefaultGroupId $script:selectedGroupId -InitialPassword $chosenPw
+        }
+        finally {
+            $chosenPw = $null
+        }
     }
     $btnRunGen.Add_Click($generateBatch)
     $lvGen.Add_DoubleClick($copySingleAction)
@@ -6312,12 +8456,9 @@ function Show-PasswordGeneratorDialog {
     Style-DialogButton -Btn $btnCopyAll -Role "Default"
     $btnCopyAll.Add_Click({
             if ($lvGen.Items.Count -eq 0) { return }
-            $allPw = @($lvGen.Items | ForEach-Object { $PSItem.SubItems.Item(1).Text }) -join "rn"
+            $allPw = @($lvGen.Items | ForEach-Object { $PSItem.SubItems.Item(1).Text }) -join "`r`n"
             [System.Windows.Forms.Clipboard]::SetText($allPw)
-            $statusLabel.Text = "Copied all $($lvGen.Items.Count) generated passwords (clears in ${ClipboardSecs}s)..."
-            $clipTimer.Stop()
-            $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
-            $clipTimer.Start()
+            Start-ClipboardCountdown -MessagePrefix "Copied all $($lvGen.Items.Count) generated passwords"
         })
     $btnSaveAsEntry = New-Object System.Windows.Forms.Button
     $btnSaveAsEntry.Text = "Save as New Entry"
@@ -6336,9 +8477,20 @@ function Show-PasswordGeneratorDialog {
         ))
     $genForm.AcceptButton = $btnRunGen
     $genForm.CancelButton = $btnCloseGen
+    $genForm.Add_FormClosing({
+            foreach ($li in $lvGen.Items) {
+                if ($li.SubItems.Count -gt 1) { $li.SubItems[1].Text = "" }
+            }
+            $lvGen.Items.Clear()
+        })
     & $generateBatch
-    [void]$genForm.ShowDialog()
-    $genForm.Dispose()
+    try {
+        [void]$genForm.ShowDialog()
+    }
+    finally {
+        $genForm.Dispose()
+        [System.GC]::Collect()
+    }
 }
 $openSettingsAction = {
     $t = Get-Theme
@@ -6350,7 +8502,7 @@ $openSettingsAction = {
 
     $cfgForm = New-Object System.Windows.Forms.Form
     $cfgForm.Text = "Settings - keepass.config.json"
-    $cfgForm.Size = New-Object System.Drawing.Size(560, 445)
+    $cfgForm.Size = New-Object System.Drawing.Size(560, 526)
     $cfgForm.StartPosition = "CenterParent"
     $cfgForm.FormBorderStyle = "FixedDialog"
     $cfgForm.MaximizeBox = $false
@@ -6381,7 +8533,7 @@ $openSettingsAction = {
 
     $tabs = New-Object System.Windows.Forms.TabControl
     $tabs.Location = "16,50"
-    $tabs.Size = "514,295"
+    $tabs.Size = New-Object System.Drawing.Size(514, 376)
     $tabs.Font = $uiFont
 
     $tabSecurity = New-Object System.Windows.Forms.TabPage("Security, Generator & UI")
@@ -6424,13 +8576,131 @@ $openSettingsAction = {
 
     $chkLockMin = New-Object System.Windows.Forms.CheckBox; $chkLockMin.Text = "LockOnMinimize (lock vault when minimized)"; $chkLockMin.Location = "16,198"; $chkLockMin.Size = "440,22"; $chkLockMin.Checked = $LockOnMinimize; $chkLockMin.ForeColor = $t.Text
     $chkTrayMin = New-Object System.Windows.Forms.CheckBox; $chkTrayMin.Text = "MinimizeToTray (hide window to system tray icon when minimized)"; $chkTrayMin.Location = "16,226"; $chkTrayMin.Size = "460,22"; $chkTrayMin.Checked = $MinimizeToTray; $chkTrayMin.ForeColor = $t.Text
+    $chkMinAfterCopy = New-Object System.Windows.Forms.CheckBox; $chkMinAfterCopy.Text = "MinimizeAfterCopy (minimize to taskbar after copying User, Pass, or 2FA)"; $chkMinAfterCopy.Location = "16,254"; $chkMinAfterCopy.Size = "475,22"; $chkMinAfterCopy.Checked = $MinimizeAfterCopy; $chkMinAfterCopy.ForeColor = $t.Text
+	
+	$whfbSupported = Test-WindowsHelloAvailable
+    $chkWhfb = New-Object System.Windows.Forms.CheckBox
+    $chkWhfb.Text = if ($whfbSupported) {
+        "EnableWhfb (unlock with Windows Hello PIN / fingerprint / face)"
+    }
+    else {
+        "EnableWhfb (Windows Hello not configured on this device)"
+    }
+    $chkWhfb.Location = "16,282"
+    $chkWhfb.Size = "475,22"
+    $chkWhfb.Checked = ($script:EnableWhfb -and $whfbSupported)
+    $chkWhfb.Enabled = $whfbSupported
+    $chkWhfb.ForeColor = $t.Text
+    $chkWhfb.Add_CheckedChanged($markCfgDirty)
+	$btnResetWhfb = New-Object System.Windows.Forms.Button
+    $btnResetWhfb.Text = "Reset / Re-link Windows Hello"
+    $btnResetWhfb.Location = "36,308"
+    $btnResetWhfb.Size = "198,26"
+    $btnResetWhfb.Enabled = $whfbSupported
+    Style-DialogButton -Btn $btnResetWhfb -Role "Subtle"
+
+    $lblWhfbStatus = New-Object System.Windows.Forms.Label
+    $lblWhfbStatus.Location = "242,312"
+    $lblWhfbStatus.Size = "250,20"
+    $lblWhfbStatus.Font = $uiSmallFont
+    $lblWhfbStatus.ForeColor = $t.Muted
+    $lblWhfbStatus.Text = if (Test-Path -LiteralPath $script:WhfbKeyPath) {
+        "Status: Linked (.whfb cache active)"
+    }
+    else {
+        "Status: Not linked"
+    }
+
+    $btnResetWhfb.Add_Click({
+            $btnResetWhfb.Enabled = $false
+            $pw = $null
+            try {
+                $targetCert = Resolve-VaultConfigPath -RawPath $txtCPath.Text.Trim()
+                if ([string]::IsNullOrWhiteSpace($targetCert)) { $targetCert = $script:CertPath }
+                $targetWhfbPath = [System.IO.Path]::ChangeExtension($targetCert, ".whfb")
+
+                if (Test-Path -LiteralPath $targetWhfbPath) {
+                    Remove-WhfbWrappedKey -InPath $targetWhfbPath
+                }
+
+                if ($null -eq $script:aesKey) {
+                    $lblWhfbStatus.Text = "Status: Cache cleared (unlock to re-link)"
+                    [System.Windows.Forms.MessageBox]::Show("Windows Hello cache cleared. Unlock the vault with your Master Password to re-link.", "Windows Hello Reset", "OK", "Information") | Out-Null
+                    return
+                }
+
+                $pw = Show-TextPromptDialog -Title "Re-link Windows Hello" -LabelText "Enter your current Master Password to re-link Windows Hello:" -IsPassword $true -Owner $cfgForm
+                if ([string]::IsNullOrWhiteSpace($pw)) {
+                    $lblWhfbStatus.Text = "Status: Not linked"
+                    return
+                }
+
+                $validPw = $false
+                if ($script:vaultMode -eq "File") {
+                    [byte[]]$testKey = Get-DerivedKey -Password $pw -Salt $script:vaultSalt
+                    $diff = 0
+                    for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($script:aesKey[$i] -bxor $testKey[$i]) }
+                    [Array]::Clear($testKey, 0, $testKey.Length)
+                    $validPw = ($diff -eq 0)
+                }
+                else {
+                    $mCmd = $script:conn.CreateCommand()
+                    $mCmd.CommandText = "SELECT salt, verifier, ver_iv FROM meta WHERE id = 1;"
+                    $mr = $mCmd.ExecuteReader()
+                    if ($mr.Read()) {
+                        [byte[]]$testKey = Get-DerivedKey -Password $pw -Salt ([byte[]]$mr["salt"])
+                        try {
+                            $validPw = ((Unprotect-Secret -Cipher ([byte[]]$mr["verifier"]) -IV ([byte[]]$mr["ver_iv"]) -Key $testKey) -eq "VAULT_OK")
+                        }
+                        catch { }
+                        [Array]::Clear($testKey, 0, $testKey.Length)
+                    }
+                    $mr.Close()
+                }
+
+                if (-not $validPw) {
+                    $lblWhfbStatus.Text = "Status: Not linked (wrong password)"
+                    [System.Windows.Forms.MessageBox]::Show("Incorrect Master Password. Windows Hello cache was cleared and not re-linked.", "Verification Failed", "OK", "Error") | Out-Null
+                    return
+                }
+
+                if (-not (Request-WindowsHelloVerification -Message "Verify identity to re-link Windows Hello" -OwnerHandle $cfgForm.Handle)) {
+                    $lblWhfbStatus.Text = "Status: Not linked (verification cancelled)"
+                    return
+                }
+
+                $whfbDir = Split-Path -Path $targetWhfbPath -Parent
+                if ($whfbDir -and -not (Test-Path -LiteralPath $whfbDir)) {
+                    New-Item -ItemType Directory -Path $whfbDir -Force | Out-Null
+                }
+
+                Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $pw -OutPath $targetWhfbPath
+
+                $chkWhfb.Checked = $true
+                $script:EnableWhfb = $true
+                $script:WhfbKeyPath = $targetWhfbPath
+                Save-AppConfig
+                $script:cfgDirty = $false
+
+                $lblWhfbStatus.Text = "Status: Linked (.whfb cache active)"
+                [System.Windows.Forms.MessageBox]::Show("Windows Hello has been reset and re-linked to your current Windows session.", "Windows Hello Linked", "OK", "Information") | Out-Null
+            }
+            finally {
+                $pw = $null
+                $btnResetWhfb.Enabled = $whfbSupported
+                $cfgForm.Enabled = $true
+                $cfgForm.Activate()
+                $cfgForm.BringToFront()
+            }
+        })
 
     $tabSecurity.Controls.AddRange(@(
             $lblIdle, $numIdle, $lblClip, $numClip,
             $lblExp, $numExp, $lblHist, $numHist,
             $lblDefLen, $numDefLen, $lblTrashRet, $numTrashRet,
             $lblDbl, $cmbDbl, $lblThm, $cmbThm,
-            $chkLockMin, $chkTrayMin
+            $chkLockMin, $chkTrayMin, $chkMinAfterCopy, $chkWhfb,
+            $btnResetWhfb, $lblWhfbStatus
         ))
 
     $lblVPath = New-Object System.Windows.Forms.Label; $lblVPath.Text = "VaultPath:"; $lblVPath.Location = "16,22"; $lblVPath.Size = "95,20"; $lblVPath.ForeColor = $t.Muted
@@ -6448,7 +8718,6 @@ $openSettingsAction = {
     $lblWPath = New-Object System.Windows.Forms.Label; $lblWPath.Text = "WordListPath:"; $lblWPath.Location = "16,142"; $lblWPath.Size = "95,20"; $lblWPath.ForeColor = $t.Muted
     $txtWPath = New-Object System.Windows.Forms.TextBox; $txtWPath.Location = "115,139"; $txtWPath.Size = "300,24"; $txtWPath.BorderStyle = "FixedSingle"; $txtWPath.BackColor = $t.Bg; $txtWPath.ForeColor = $t.Text; $txtWPath.Text = (ConvertTo-PortableConfigPath -FullPath $WordListPath)
     $btnBrowseWords = New-Object System.Windows.Forms.Button; $btnBrowseWords.Text = "Browse"; $btnBrowseWords.Location = "421,138"; $btnBrowseWords.Size = "70,26"; Style-DialogButton -Btn $btnBrowseWords -Role "Default"
-
     $lblFileLoc = New-Object System.Windows.Forms.Label; $lblFileLoc.Text = "Config File: $ConfigPath"; $lblFileLoc.Font = $uiSmallFont; $lblFileLoc.Location = "16,184"; $lblFileLoc.Size = "475,32"; $lblFileLoc.ForeColor = $t.Muted
 
     $btnBrowseVault.Add_Click({
@@ -6462,15 +8731,15 @@ $openSettingsAction = {
             if ($sfd.ShowDialog() -eq "OK") { $txtVPath.Text = ConvertTo-PortableConfigPath -FullPath $sfd.FileName }
         })
     $btnBrowseDll.Add_Click({
-            $ofd = New-Object System.Windows.Forms.OpenFileDialog; $ofd.Title = "Select System.Data.SQLite.dll"; $ofd.Filter = "DLL Files (.dll)|.dll|All Files (.)|."
+            $ofd = New-Object System.Windows.Forms.OpenFileDialog; $ofd.Title = "Select System.Data.SQLite.dll"; $ofd.Filter = "DLL Files (*.dll)|*.dll|All Files (*.*)|*.*"
             if ($ofd.ShowDialog() -eq "OK") { $txtDPath.Text = ConvertTo-PortableConfigPath -FullPath $ofd.FileName }
         })
     $btnBrowseCert.Add_Click({
-            $sfd = New-Object System.Windows.Forms.SaveFileDialog; $sfd.Title = "Select Certificate File (.pfx.b64)"; $sfd.Filter = "Base64 PFX (.b64)|.b64|All Files (.)|."; $sfd.OverwritePrompt = $false; $sfd.CheckFileExists = $false
+            $sfd = New-Object System.Windows.Forms.SaveFileDialog; $sfd.Title = "Select Certificate File (.pfx.b64)"; $sfd.Filter = "Base64 PFX (*.b64)|*.b64|All Files (*.*)|*.*"; $sfd.OverwritePrompt = $false; $sfd.CheckFileExists = $false
             if ($sfd.ShowDialog() -eq "OK") { $txtCPath.Text = ConvertTo-PortableConfigPath -FullPath $sfd.FileName }
         })
     $btnBrowseWords.Add_Click({
-            $ofd = New-Object System.Windows.Forms.OpenFileDialog; $ofd.Title = "Select Wordlist File (.txt)"; $ofd.Filter = "Text Files (.txt)|.txt|All Files (.)|."
+            $ofd = New-Object System.Windows.Forms.OpenFileDialog; $ofd.Title = "Select Wordlist File (.txt)"; $ofd.Filter = "Text Files (*.txt)|*.txt|All Files (*.*)|*.*"
             if ($ofd.ShowDialog() -eq "OK") { $txtWPath.Text = ConvertTo-PortableConfigPath -FullPath $ofd.FileName }
         })
     $tabPaths.Controls.AddRange(@(
@@ -6487,23 +8756,33 @@ $openSettingsAction = {
     $cmbThm.Add_SelectedIndexChanged($markCfgDirty)
     $chkLockMin.Add_CheckedChanged($markCfgDirty)
     $chkTrayMin.Add_CheckedChanged($markCfgDirty)
+    $chkMinAfterCopy.Add_CheckedChanged($markCfgDirty)
     foreach ($txtCtrl in @($txtVPath, $txtDPath, $txtCPath, $txtWPath)) {
         $txtCtrl.Add_TextChanged($markCfgDirty)
     }
-    $btnSaveCfg = New-Object System.Windows.Forms.Button; $btnSaveCfg.Text = "Save Config"; $btnSaveCfg.Location = "348,358"; $btnSaveCfg.Size = "98,32"; $btnSaveCfg.DialogResult = "OK"
+    $btnSaveCfg = New-Object System.Windows.Forms.Button; $btnSaveCfg.Text = "Save Config"; $btnSaveCfg.Location = "348,434"; $btnSaveCfg.Size = "98,32"; $btnSaveCfg.DialogResult = "OK"
     Style-DialogButton -Btn $btnSaveCfg -Role "Primary"
-    $btnCanCfg = New-Object System.Windows.Forms.Button; $btnCanCfg.Text = "Cancel"; $btnCanCfg.Location = "452,358"; $btnCanCfg.Size = "78,32"; $btnCanCfg.DialogResult = "Cancel"
+    $btnCanCfg = New-Object System.Windows.Forms.Button; $btnCanCfg.Text = "Cancel"; $btnCanCfg.Location = "452,434"; $btnCanCfg.Size = "78,32"; $btnCanCfg.DialogResult = "Cancel"
     Style-DialogButton -Btn $btnCanCfg -Role "Default"
     $cfgForm.Controls.AddRange(@($btnSaveCfg, $btnCanCfg))
     $cfgForm.AcceptButton = $btnSaveCfg
     $cfgForm.CancelButton = $btnCanCfg
-    Register-UnsavedCloseGuard -Form $cfgForm -SaveButton $btnSaveCfg -PromptTitle "Unsaved Settings" -PromptMessage "You have unsaved configuration changes.nnSave changes before closing?" -IsDirtyScript { $script:cfgDirty } -ValidateScript {
+    Register-UnsavedCloseGuard -Form $cfgForm -SaveButton $btnSaveCfg -PromptTitle "Unsaved Settings" -PromptMessage "You have unsaved configuration changes.`n`nSave changes before closing?" -IsDirtyScript { $script:cfgDirty } -ValidateScript {
         if ([string]::IsNullOrWhiteSpace($txtVPath.Text) -or [string]::IsNullOrWhiteSpace($txtDPath.Text) -or [string]::IsNullOrWhiteSpace($txtCPath.Text)) {
             [System.Windows.Forms.MessageBox]::Show("VaultPath, DllPath, and CertPath cannot be empty.", "Invalid Configuration", "OK", "Warning") | Out-Null
             return $false
         }
         return $true
     }
+    $btnSaveCfg.Add_Click({
+            $cfgForm.DialogResult = [System.Windows.Forms.DialogResult]::OK
+            $cfgForm.BeginInvoke([Action] { $cfgForm.Close() })
+        })
+    $btnCanCfg.Add_Click({
+            $cfgForm.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+            $cfgForm.BeginInvoke([Action] { $cfgForm.Close() })
+        })
+
     if ($cfgForm.ShowDialog() -eq "OK") {
         $script:TrashRetentionDays = [int]$numTrashRet.Value
         $newVaultFull = Resolve-VaultConfigPath -RawPath $txtVPath.Text.Trim()
@@ -6512,10 +8791,26 @@ $openSettingsAction = {
         $newWordsFull = Resolve-VaultConfigPath -RawPath $txtWPath.Text.Trim()
         $corePathsChanged = ($newVaultFull -ne $VaultPath) -or ($newDllFull -ne $dllPath) -or ($newCertFull -ne $CertPath)
         if ($newWordsFull -ne $WordListPath) { $script:customWordList = $null }
-        $script:VaultPath = $newVaultFull
+		$script:VaultPath = $newVaultFull
         $script:dllPath = $newDllFull
         $script:CertPath = $newCertFull
         $script:WordListPath = $newWordsFull
+        $script:EnableWhfb = $chkWhfb.Checked
+        $script:WhfbKeyPath = [System.IO.Path]::ChangeExtension($script:CertPath, ".whfb")
+        if (-not $script:EnableWhfb) {
+            Remove-WhfbWrappedKey -InPath $script:WhfbKeyPath
+        }
+        elseif ($script:EnableWhfb -and $whfbSupported -and $null -ne $script:aesKey -and -not (Test-Path -LiteralPath $script:WhfbKeyPath)) {
+            $pwForCache = Show-TextPromptDialog -Title "Link Windows Hello" -LabelText "Enter your current Master Password to enable Windows Hello:" -IsPassword $true
+            if (-not [string]::IsNullOrWhiteSpace($pwForCache)) {
+                try {
+                    Save-WhfbWrappedKey -AesKey $script:aesKey -MasterPassword $pwForCache -OutPath $script:WhfbKeyPath
+                }
+                finally {
+                    $pwForCache = $null
+                }
+            }
+        }
         $script:IdleLockMinutes = [int]$numIdle.Value
         $script:ClipboardSecs = [int]$numClip.Value
         $script:PasswordExpiryDays = [int]$numExp.Value
@@ -6523,12 +8818,12 @@ $openSettingsAction = {
         $script:DefaultPasswordLength = [int]$numDefLen.Value
         $script:LockOnMinimize = $chkLockMin.Checked
         $script:MinimizeToTray = $chkTrayMin.Checked
+        $script:MinimizeAfterCopy = $chkMinAfterCopy.Checked
         $script:isDarkTheme = ($cmbThm.SelectedIndex -eq 0)
         $script:DoubleClickAction = [string]$cmbDbl.SelectedItem
         Save-AppConfig
         Apply-AppTheme
         $miViewExpired.Text = "Filter: Old Passwords (>${PasswordExpiryDays}d)"
-        $clipTimer.Interval = [Math]::Max(1, $ClipboardSecs) * 1000
         $script:lastActivity = [DateTime]::UtcNow
         if ($IdleLockMinutes -gt 0) { $idleTimer.Start() } else { $idleTimer.Stop() }
         $purgedCount = Invoke-AutoPurgeTrash
@@ -6536,7 +8831,7 @@ $openSettingsAction = {
         Update-Grid -Filter $txtSearch.Text
         if ($corePathsChanged) {
             $statusLabel.Text = "Saved keepass.config.json. Restart keepass.ps1 to apply updated database/DLL paths."
-            [System.Windows.Forms.MessageBox]::Show("Saved changes to keepass.config.json.nnRestart keepass.ps1 to apply updated VaultPath, DllPath, or CertPath.", "Restart Recommended", "OK", "Information") | Out-Null
+            [System.Windows.Forms.MessageBox]::Show("Saved changes to keepass.config.json.`n`nRestart keepass.ps1 to apply updated VaultPath, DllPath, or CertPath.", "Restart Recommended", "OK", "Information") | Out-Null
         }
         else {
             $statusLabel.Text = "Saved keepass.config.json."
@@ -6547,137 +8842,169 @@ $openSettingsAction = {
 $backupVaultAction = {
     $sfd = New-Object System.Windows.Forms.SaveFileDialog
     $sfd.Title = "Export Encrypted JSON Backup"
-    $sfd.Filter = "Encrypted Backup (.bak)|.bak|All Files (.)|."
+    $sfd.Filter = "Encrypted Backup (*.bak)|*.bak|All Files (*.*)|*.*"
     $sfd.FileName = "vault_backup_$(Get-Date -Format 'yyyyMMdd_HHmmss').bak"
     if ($sfd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
     $bakPass = Show-TextPromptDialog -Title "Backup Encryption Password" -LabelText "Enter a password to encrypt this backup file:" -IsPassword $true
     if ([string]::IsNullOrWhiteSpace($bakPass)) { return }
-    $groupsOut = @()
-    $entriesOut = @()
-    if ($script:vaultMode -eq "File") {
-        foreach ($g in $script:vaultStore.groups) {
-            $groupsOut += [ordered]@{
-                id         = [int]$g.id
-                parent_id  = if ($null -eq $g.parent_id) { $null } else { [int]$g.parent_id }
-                name       = Unprotect-FieldBox -Box $g.name -Key $script:aesKey
-                sort_order = [int]$g.sort_order
-            }
-        }
-        foreach ($e in $script:vaultStore.entries) {
-            $efList = @()
-            foreach ($ef in $e.extra_fields) {
-                $efList += [ordered]@{ name = (Unprotect-FieldBox -Box $ef.name -Key $script:aesKey); value = (Unprotect-FieldBox -Box $ef.value -Key $script:aesKey) }
-            }
-            $attList = @()
-            foreach ($att in $e.attachments) {
-                [byte[]]$rawBytes = Unprotect-BytesBox -Box $att.data -Key $script:aesKey
-                $attList += [ordered]@{ name = (Unprotect-FieldBox -Box $att.name -Key $script:aesKey); data_base64 = [Convert]::ToBase64String($rawBytes) }
-            }
-            $entriesOut += [ordered]@{
-                group_id     = if ($null -eq $e.group_id) { $null } else { [int]$e.group_id }
-                title        = Unprotect-FieldBox -Box $e.title -Key $script:aesKey
-                username     = Unprotect-FieldBox -Box $e.username -Key $script:aesKey
-                password     = Unprotect-FieldBox -Box $e.password -Key $script:aesKey
-                url          = Unprotect-FieldBox -Box $e.url -Key $script:aesKey
-                totp         = Unprotect-FieldBox -Box $e.totp -Key $script:aesKey
-                notes        = Unprotect-FieldBox -Box $e.notes -Key $script:aesKey
-                updated_at   = [string]$e.updated_at
-                is_pinned    = [int]$e.is_pinned
-                deleted_at   = $e.deleted_at
-                extra_fields = $efList
-                attachments  = $attList
-            }
-        }
-    }
-    else {
-        $gCmd = $script:conn.CreateCommand()
-        $gCmd.CommandText = "SELECT id, parent_id, name, name_iv, COALESCE(sort_order, id) AS sort_order FROM groups;"
-        $gr = $gCmd.ExecuteReader()
-        while ($gr.Read()) {
-            $groupsOut += [ordered]@{
-                id         = [int]$gr["id"]
-                parent_id  = if ($gr["parent_id"] -is [DBNull]) { $null } else { [int]$gr["parent_id"] }
-                name       = Unprotect-Secret -Cipher ([byte[]]$gr["name"]) -IV ([byte[]]$gr["name_iv"]) -Key $script:aesKey
-                sort_order = [int]$gr["sort_order"]
-            }
-        }
-        $gr.Close()
-        $fieldsByEntry = @{}
-        $fCmd = $script:conn.CreateCommand()
-        $fCmd.CommandText = "SELECT entry_id, field_name, name_iv, field_value, val_iv FROM entry_fields ORDER BY id ASC;"
-        $fr = $fCmd.ExecuteReader()
-        while ($fr.Read()) {
-            $eid = [int]$fr["entry_id"]
-            if (-not $fieldsByEntry.ContainsKey($eid)) {
-                $fieldsByEntry[$eid] = New-Object System.Collections.Generic.List[object]
-            }
-            $fieldsByEntry[$eid].Add([ordered]@{
-                    name  = Unprotect-Secret -Cipher ([byte[]]$fr["field_name"]) -IV ([byte[]]$fr["name_iv"]) -Key $script:aesKey
-                    value = Unprotect-Secret -Cipher ([byte[]]$fr["field_value"]) -IV ([byte[]]$fr["val_iv"]) -Key $script:aesKey
+
+    $groupsOut = New-Object System.Collections.Generic.List[object]
+    $entriesOut = New-Object System.Collections.Generic.List[object]
+    $fieldsByEntry = @{}
+    $attsByEntry = @{}
+    $jsonText = $null
+    $activeReader = $null
+
+    try {
+        if ($script:vaultMode -eq "File") {
+            foreach ($g in $script:vaultStore.groups) {
+                $groupsOut.Add([ordered]@{
+                    id         = [int]$g.id
+                    parent_id  = if ($null -eq $g.parent_id) { $null } else { [int]$g.parent_id }
+                    name       = Unprotect-FieldBox -Box $g.name -Key $script:aesKey
+                    sort_order = [int]$g.sort_order
                 })
-        }
-        $fr.Close()
-        $attsByEntry = @{}
-        $aCmd = $script:conn.CreateCommand()
-        $aCmd.CommandText = "SELECT entry_id, file_name, name_iv, file_data, data_iv FROM entry_attachments ORDER BY id ASC;"
-        $ar = $aCmd.ExecuteReader()
-        while ($ar.Read()) {
-            $eid = [int]$ar["entry_id"]
-            if (-not $attsByEntry.ContainsKey($eid)) {
-                $attsByEntry[$eid] = New-Object System.Collections.Generic.List[object]
             }
-            [byte[]]$rawBytes = Unprotect-Bytes -Cipher ([byte[]]$ar["file_data"]) -IV ([byte[]]$ar["data_iv"]) -Key $script:aesKey
-            $attsByEntry[$eid].Add([ordered]@{
-                    name        = Unprotect-Secret -Cipher ([byte[]]$ar["file_name"]) -IV ([byte[]]$ar["name_iv"]) -Key $script:aesKey
-                    data_base64 = [Convert]::ToBase64String($rawBytes)
+            foreach ($e in $script:vaultStore.entries) {
+                $efList = @()
+                foreach ($ef in $e.extra_fields) {
+                    $efList += [ordered]@{ name = (Unprotect-FieldBox -Box $ef.name -Key $script:aesKey); value = (Unprotect-FieldBox -Box $ef.value -Key $script:aesKey) }
+                }
+                $attList = @()
+                foreach ($att in $e.attachments) {
+                    [byte[]]$rawBytes = Unprotect-BytesBox -Box $att.data -Key $script:aesKey
+                    try {
+                        $attList += [ordered]@{ name = (Unprotect-FieldBox -Box $att.name -Key $script:aesKey); data_base64 = [Convert]::ToBase64String($rawBytes) }
+                    }
+                    finally {
+                        if ($rawBytes.Length -gt 0) { [Array]::Clear($rawBytes, 0, $rawBytes.Length) }
+                    }
+                }
+                $entriesOut.Add([ordered]@{
+                    group_id     = if ($null -eq $e.group_id) { $null } else { [int]$e.group_id }
+                    title        = Unprotect-FieldBox -Box $e.title -Key $script:aesKey
+                    username     = Unprotect-FieldBox -Box $e.username -Key $script:aesKey
+                    password     = Unprotect-FieldBox -Box $e.password -Key $script:aesKey
+                    url          = Unprotect-FieldBox -Box $e.url -Key $script:aesKey
+                    totp         = Unprotect-FieldBox -Box $e.totp -Key $script:aesKey
+                    notes        = Unprotect-FieldBox -Box $e.notes -Key $script:aesKey
+                    updated_at   = [string]$e.updated_at
+                    is_pinned    = [int]$e.is_pinned
+                    deleted_at   = $e.deleted_at
+                    extra_fields = $efList
+                    attachments  = $attList
                 })
-        }
-        $ar.Close()
-        $eCmd = $script:conn.CreateCommand()
-        $eCmd.CommandText = "SELECT id, group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv, updated_at, COALESCE(is_pinned, 0) AS is_pinned, deleted_at FROM entries;"
-        $er = $eCmd.ExecuteReader()
-        while ($er.Read()) {
-            $eid = [int]$er["id"]
-            $efList = if ($fieldsByEntry.ContainsKey($eid)) { @($fieldsByEntry[$eid]) } else { @() }
-            $attList = if ($attsByEntry.ContainsKey($eid)) { @($attsByEntry[$eid]) } else { @() }
-            $entriesOut += [ordered]@{
-                group_id     = if ($er["group_id"] -is [DBNull]) { $null } else { [int]$er["group_id"] }
-                title        = Unprotect-Secret -Cipher ([byte[]]$er["title"]) -IV ([byte[]]$er["title_iv"]) -Key $script:aesKey
-                username     = Unprotect-Secret -Cipher ([byte[]]$er["username"]) -IV ([byte[]]$er["user_iv"]) -Key $script:aesKey
-                password     = Unprotect-Secret -Cipher ([byte[]]$er["encrypted_password"]) -IV ([byte[]]$er["iv"]) -Key $script:aesKey
-                url          = if ($er["url"] -is [DBNull] -or $er["url_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$er["url"]) -IV ([byte[]]$er["url_iv"]) -Key $script:aesKey }
-                totp         = if ($er["totp_secret"] -is [DBNull] -or $er["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$er["totp_secret"]) -IV ([byte[]]$er["totp_iv"]) -Key $script:aesKey }
-                notes        = Unprotect-Secret -Cipher ([byte[]]$er["notes"]) -IV ([byte[]]$er["notes_iv"]) -Key $script:aesKey
-                updated_at   = [string]$er["updated_at"]
-                is_pinned    = [int]$er["is_pinned"]
-                deleted_at   = if ($er["deleted_at"] -is [DBNull]) { $null } else { [string]$er["deleted_at"] }
-                extra_fields = $efList
-                attachments  = $attList
             }
         }
-        $er.Close()
+        else {
+            $gCmd = $script:conn.CreateCommand()
+            $gCmd.CommandText = "SELECT id, parent_id, name, name_iv, COALESCE(sort_order, id) AS sort_order FROM groups;"
+            $activeReader = $gCmd.ExecuteReader()
+            while ($activeReader.Read()) {
+                $groupsOut.Add([ordered]@{
+                    id         = [int]$activeReader["id"]
+                    parent_id  = if ($activeReader["parent_id"] -is [DBNull]) { $null } else { [int]$activeReader["parent_id"] }
+                    name       = Unprotect-Secret -Cipher ([byte[]]$activeReader["name"]) -IV ([byte[]]$activeReader["name_iv"]) -Key $script:aesKey
+                    sort_order = [int]$activeReader["sort_order"]
+                })
+            }
+            $activeReader.Close(); $activeReader = $null
+
+            $fCmd = $script:conn.CreateCommand()
+            $fCmd.CommandText = "SELECT entry_id, field_name, name_iv, field_value, val_iv FROM entry_fields ORDER BY id ASC;"
+            $activeReader = $fCmd.ExecuteReader()
+            while ($activeReader.Read()) {
+                $eid = [int]$activeReader["entry_id"]
+                if (-not $fieldsByEntry.ContainsKey($eid)) { $fieldsByEntry[$eid] = New-Object System.Collections.Generic.List[object] }
+                $fieldsByEntry[$eid].Add([ordered]@{
+                        name  = Unprotect-Secret -Cipher ([byte[]]$activeReader["field_name"]) -IV ([byte[]]$activeReader["name_iv"]) -Key $script:aesKey
+                        value = Unprotect-Secret -Cipher ([byte[]]$activeReader["field_value"]) -IV ([byte[]]$activeReader["val_iv"]) -Key $script:aesKey
+                    })
+            }
+            $activeReader.Close(); $activeReader = $null
+
+            $aCmd = $script:conn.CreateCommand()
+            $aCmd.CommandText = "SELECT entry_id, file_name, name_iv, file_data, data_iv FROM entry_attachments ORDER BY id ASC;"
+            $activeReader = $aCmd.ExecuteReader()
+            while ($activeReader.Read()) {
+                $eid = [int]$activeReader["entry_id"]
+                if (-not $attsByEntry.ContainsKey($eid)) { $attsByEntry[$eid] = New-Object System.Collections.Generic.List[object] }
+                [byte[]]$rawBytes = Unprotect-Bytes -Cipher ([byte[]]$activeReader["file_data"]) -IV ([byte[]]$activeReader["data_iv"]) -Key $script:aesKey
+                try {
+                    $attsByEntry[$eid].Add([ordered]@{
+                            name        = Unprotect-Secret -Cipher ([byte[]]$activeReader["file_name"]) -IV ([byte[]]$activeReader["name_iv"]) -Key $script:aesKey
+                            data_base64 = [Convert]::ToBase64String($rawBytes)
+                        })
+                }
+                finally {
+                    if ($rawBytes.Length -gt 0) { [Array]::Clear($rawBytes, 0, $rawBytes.Length) }
+                }
+            }
+            $activeReader.Close(); $activeReader = $null
+
+            $eCmd = $script:conn.CreateCommand()
+            $eCmd.CommandText = "SELECT id, group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv, updated_at, COALESCE(is_pinned, 0) AS is_pinned, deleted_at FROM entries;"
+            $activeReader = $eCmd.ExecuteReader()
+            while ($activeReader.Read()) {
+                $eid = [int]$activeReader["id"]
+                $efList = if ($fieldsByEntry.ContainsKey($eid)) { @($fieldsByEntry[$eid]) } else { @() }
+                $attList = if ($attsByEntry.ContainsKey($eid)) { @($attsByEntry[$eid]) } else { @() }
+                $entriesOut.Add([ordered]@{
+                    group_id     = if ($activeReader["group_id"] -is [DBNull]) { $null } else { [int]$activeReader["group_id"] }
+                    title        = Unprotect-Secret -Cipher ([byte[]]$activeReader["title"]) -IV ([byte[]]$activeReader["title_iv"]) -Key $script:aesKey
+                    username     = Unprotect-Secret -Cipher ([byte[]]$activeReader["username"]) -IV ([byte[]]$activeReader["user_iv"]) -Key $script:aesKey
+                    password     = Unprotect-Secret -Cipher ([byte[]]$activeReader["encrypted_password"]) -IV ([byte[]]$activeReader["iv"]) -Key $script:aesKey
+                    url          = if ($activeReader["url"] -is [DBNull] -or $activeReader["url_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$activeReader["url"]) -IV ([byte[]]$activeReader["url_iv"]) -Key $script:aesKey }
+                    totp         = if ($activeReader["totp_secret"] -is [DBNull] -or $activeReader["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$activeReader["totp_secret"]) -IV ([byte[]]$activeReader["totp_iv"]) -Key $script:aesKey }
+                    notes        = Unprotect-Secret -Cipher ([byte[]]$activeReader["notes"]) -IV ([byte[]]$activeReader["notes_iv"]) -Key $script:aesKey
+                    updated_at   = [string]$activeReader["updated_at"]
+                    is_pinned    = [int]$activeReader["is_pinned"]
+                    deleted_at   = if ($activeReader["deleted_at"] -is [DBNull]) { $null } else { [string]$activeReader["deleted_at"] }
+                    extra_fields = $efList
+                    attachments  = $attList
+                })
+            }
+            $activeReader.Close(); $activeReader = $null
+        }
+
+        $payloadObj = [ordered]@{
+            exported_at = [DateTime]::UtcNow.ToString("o")
+            groups      = @($groupsOut)
+            entries     = @($entriesOut)
+        }
+        $jsonText = $payloadObj | ConvertTo-Json -Depth 6 -Compress
+        $bakSalt = New-Object byte[] 16
+        $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        $rng.GetBytes($bakSalt); $rng.Dispose()
+        [byte[]]$bakKey = Get-DerivedKey -Password $bakPass -Salt $bakSalt
+        try {
+            $bakEnc = Protect-Secret -PlainText $jsonText -Key $bakKey
+            $envelope = [ordered]@{
+                version = 2
+                salt    = [Convert]::ToBase64String($bakSalt)
+                iv      = [Convert]::ToBase64String($bakEnc.IV)
+                cipher  = [Convert]::ToBase64String($bakEnc.Cipher)
+            }
+            $envelope | ConvertTo-Json -Depth 2 | Set-Content -Path $sfd.FileName -Encoding UTF8
+            $statusLabel.Text = "Exported $($entriesOut.Count) entries and $($groupsOut.Count) groups to encrypted backup."
+        }
+        finally {
+            [Array]::Clear($bakKey, 0, $bakKey.Length)
+        }
     }
-    $payloadObj = [ordered]@{
-        exported_at = [DateTime]::UtcNow.ToString("o")
-        groups      = $groupsOut
-        entries     = $entriesOut
+    finally {
+        if ($null -ne $activeReader) { try { $activeReader.Close() } catch { } }
+        $bakPass = $null; $jsonText = $null; $payloadObj = $null
+        foreach ($ent in $entriesOut) {
+            $ent.password = $null; $ent.totp = $null; $ent.username = $null; $ent.notes = $null
+            foreach ($ef in $ent.extra_fields) { $ef.value = $null }
+            foreach ($att in $ent.attachments) { $att.data_base64 = $null }
+        }
+        $entriesOut.Clear(); $groupsOut.Clear(); $fieldsByEntry.Clear(); $attsByEntry.Clear()
+        [System.GC]::Collect()
     }
-    $jsonText = $payloadObj | ConvertTo-Json -Depth 6 -Compress
-    $bakSalt = New-Object byte[] 16
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bakSalt)
-    [byte[]]$bakKey = Get-DerivedKey -Password $bakPass -Salt $bakSalt
-    $bakEnc = Protect-Secret -PlainText $jsonText -Key $bakKey
-    $envelope = [ordered]@{
-        version = 2
-        salt    = [Convert]::ToBase64String($bakSalt)
-        iv      = [Convert]::ToBase64String($bakEnc.IV)
-        cipher  = [Convert]::ToBase64String($bakEnc.Cipher)
-    }
-    $envelope | ConvertTo-Json -Depth 2 | Set-Content -Path $sfd.FileName -Encoding UTF8
-    [Array]::Clear($bakKey, 0, $bakKey.Length)
-    $bakPass = $null
-    $statusLabel.Text = "Exported $($entriesOut.Count) entries and $($groupsOut.Count) groups to encrypted backup."
 }
+
 $restoreVaultAction = {
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
     $ofd.Title = "Restore Encrypted JSON Backup"
@@ -6687,249 +9014,261 @@ $restoreVaultAction = {
     $bakPass = Show-TextPromptDialog -Title "Decrypt Backup File" -LabelText "Enter the password used to encrypt this backup:" -IsPassword $true
     if ([string]::IsNullOrWhiteSpace($bakPass)) { return }
 
+    $data = $null
+    $jsonText = $null
     try {
-        $envelope = Get-Content -Path $ofd.FileName -Raw | ConvertFrom-Json
-        [byte[]]$bakSalt = [Convert]::FromBase64String($envelope.salt)
-        [byte[]]$bakIv = [Convert]::FromBase64String($envelope.iv)
-        [byte[]]$bakCipher = [Convert]::FromBase64String($envelope.cipher)
+        try {
+            $envelope = Get-Content -Path $ofd.FileName -Raw | ConvertFrom-Json
+            [byte[]]$bakSalt = [Convert]::FromBase64String($envelope.salt)
+            [byte[]]$bakIv = [Convert]::FromBase64String($envelope.iv)
+            [byte[]]$bakCipher = [Convert]::FromBase64String($envelope.cipher)
 
-        [byte[]]$bakKey = Get-DerivedKey -Password $bakPass -Salt $bakSalt
-        $jsonText = Unprotect-Secret -Cipher $bakCipher -IV $bakIv -Key $bakKey
-        [Array]::Clear($bakKey, 0, $bakKey.Length)
-        $bakPass = $null
+            [byte[]]$bakKey = Get-DerivedKey -Password $bakPass -Salt $bakSalt
+            try {
+                $jsonText = Unprotect-Secret -Cipher $bakCipher -IV $bakIv -Key $bakKey
+            }
+            finally {
+                [Array]::Clear($bakKey, 0, $bakKey.Length)
+                $bakPass = $null
+            }
 
-        $data = $jsonText | ConvertFrom-Json
-    }
-    catch {
-        [System.Windows.Forms.MessageBox]::Show("Failed to decrypt backup. Check the backup password or file integrity.", "Restore Failed", "OK", "Error") | Out-Null
-        return
-    }
-
-    $modeChoice = [System.Windows.Forms.MessageBox]::Show(
-        "Found $($data.entries.Count) entries and $($data.groups.Count) groups.`n`nClick YES to MERGE into your current vault.`nClick NO to REPLACE all current groups and entries.",
-        "Restore Mode",
-        "YesNoCancel",
-        "Question"
-    )
-    if ($modeChoice -eq [System.Windows.Forms.DialogResult]::Cancel) { return }
-
-    if ($script:vaultMode -eq "File") {
-        if ($modeChoice -eq [System.Windows.Forms.DialogResult]::No) {
-            $script:vaultStore.groups.Clear()
-            $script:vaultStore.entries.Clear()
-            $script:vaultStore.nextGroupId = 1
-            $script:vaultStore.nextEntryId = 1
+            $data = $jsonText | ConvertFrom-Json
+            $jsonText = $null
+        }
+        catch {
+            [System.Windows.Forms.MessageBox]::Show("Failed to decrypt backup. Check the backup password or file integrity.", "Restore Failed", "OK", "Error") | Out-Null
+            return
         }
 
-        $oldToNewGroupId = @{}
-        $remainingGroups = New-Object System.Collections.Generic.List[object]
-        foreach ($g in $data.groups) { $remainingGroups.Add($g) }
-        $progressMade = $true
-        while ($remainingGroups.Count -gt 0 -and $progressMade) {
-            $progressMade = $false
-            for ($i = $remainingGroups.Count - 1; $i -ge 0; $i--) {
-                $g = $remainingGroups[$i]
-                $canInsert = ($null -eq $g.parent_id) -or ($oldToNewGroupId.ContainsKey([int]$g.parent_id))
-                if ($canInsert) {
-                    $newParentId = if ($null -eq $g.parent_id) { $null } else { [int]$oldToNewGroupId[[int]$g.parent_id] }
-                    $soVal = if ($null -ne $g.sort_order) { [int]$g.sort_order } else { [int]$g.id }
-                    $createdId = [int]$script:vaultStore.nextGroupId
-                    $script:vaultStore.nextGroupId = $createdId + 1
-                    $script:vaultStore.groups.Add([PSCustomObject]@{
-                            id         = $createdId
-                            parent_id  = $newParentId
-                            name       = (Protect-FieldBox -PlainText ([string]$g.name) -Key $script:aesKey)
-                            sort_order = $soVal
-                        })
-                    $oldToNewGroupId[[int]$g.id] = $createdId
-                    $remainingGroups.RemoveAt($i)
-                    $progressMade = $true
+        $modeChoice = [System.Windows.Forms.MessageBox]::Show(
+            "Found $($data.entries.Count) entries and $($data.groups.Count) groups.`n`nClick YES to MERGE into your current vault.`nClick NO to REPLACE all current groups and entries.",
+            "Restore Mode",
+            "YesNoCancel",
+            "Question"
+        )
+        if ($modeChoice -eq [System.Windows.Forms.DialogResult]::Cancel) { return }
+
+        if ($script:vaultMode -eq "File") {
+            if ($modeChoice -eq [System.Windows.Forms.DialogResult]::No) {
+                $script:vaultStore.groups.Clear()
+                $script:vaultStore.entries.Clear()
+                $script:vaultStore.nextGroupId = 1
+                $script:vaultStore.nextEntryId = 1
+            }
+
+            $oldToNewGroupId = @{}
+            $remainingGroups = New-Object System.Collections.Generic.List[object]
+            foreach ($g in $data.groups) { $remainingGroups.Add($g) }
+            $progressMade = $true
+            while ($remainingGroups.Count -gt 0 -and $progressMade) {
+                $progressMade = $false
+                for ($i = $remainingGroups.Count - 1; $i -ge 0; $i--) {
+                    $g = $remainingGroups[$i]
+                    $canInsert = ($null -eq $g.parent_id) -or ($oldToNewGroupId.ContainsKey([int]$g.parent_id))
+                    if ($canInsert) {
+                        $newParentId = if ($null -eq $g.parent_id) { $null } else { [int]$oldToNewGroupId[[int]$g.parent_id] }
+                        $soVal = if ($null -ne $g.sort_order) { [int]$g.sort_order } else { [int]$g.id }
+                        $createdId = [int]$script:vaultStore.nextGroupId
+                        $script:vaultStore.nextGroupId = $createdId + 1
+                        $script:vaultStore.groups.Add([PSCustomObject]@{
+                                id         = $createdId
+                                parent_id  = $newParentId
+                                name       = (Protect-FieldBox -PlainText ([string]$g.name) -Key $script:aesKey)
+                                sort_order = $soVal
+                            })
+                        $oldToNewGroupId[[int]$g.id] = $createdId
+                        $remainingGroups.RemoveAt($i)
+                        $progressMade = $true
+                    }
                 }
             }
-        }
-        foreach ($g in $remainingGroups) {
-            $soVal = if ($null -ne $g.sort_order) { [int]$g.sort_order } else { [int]$g.id }
-            $createdId = [int]$script:vaultStore.nextGroupId
-            $script:vaultStore.nextGroupId = $createdId + 1
-            $script:vaultStore.groups.Add([PSCustomObject]@{
-                    id         = $createdId
-                    parent_id  = $null
-                    name       = (Protect-FieldBox -PlainText ([string]$g.name) -Key $script:aesKey)
-                    sort_order = $soVal
-                })
-            $oldToNewGroupId[[int]$g.id] = $createdId
+            foreach ($g in $remainingGroups) {
+                $soVal = if ($null -ne $g.sort_order) { [int]$g.sort_order } else { [int]$g.id }
+                $createdId = [int]$script:vaultStore.nextGroupId
+                $script:vaultStore.nextGroupId = $createdId + 1
+                $script:vaultStore.groups.Add([PSCustomObject]@{
+                        id         = $createdId
+                        parent_id  = $null
+                        name       = (Protect-FieldBox -PlainText ([string]$g.name) -Key $script:aesKey)
+                        sort_order = $soVal
+                    })
+                $oldToNewGroupId[[int]$g.id] = $createdId
+            }
+
+            foreach ($e in $data.entries) {
+                $mappedGid = if ($null -ne $e.group_id -and $oldToNewGroupId.ContainsKey([int]$e.group_id)) { [int]$oldToNewGroupId[[int]$e.group_id] } else { $null }
+                $efArr = @()
+                if ($null -ne $e.extra_fields) {
+                    foreach ($ef in $e.extra_fields) {
+                        $efArr += [PSCustomObject]@{ name = (Protect-FieldBox -PlainText ([string]$ef.name) -Key $script:aesKey); value = (Protect-FieldBox -PlainText ([string]$ef.value) -Key $script:aesKey) }
+                        $ef.value = $null
+                    }
+                }
+                $attArr = @()
+                if ($null -ne $e.attachments) {
+                    foreach ($att in $e.attachments) {
+                        [byte[]]$rawBytes = [Convert]::FromBase64String([string]$att.data_base64)
+                        try {
+                            $attArr += [PSCustomObject]@{ name = (Protect-FieldBox -PlainText ([string]$att.name) -Key $script:aesKey); data = (Protect-BytesBox -PlainBytes $rawBytes -Key $script:aesKey) }
+                        }
+                        finally {
+                            if ($rawBytes.Length -gt 0) { [Array]::Clear($rawBytes, 0, $rawBytes.Length) }
+                            $att.data_base64 = $null
+                        }
+                    }
+                }
+                $newEid = [int]$script:vaultStore.nextEntryId
+                $script:vaultStore.nextEntryId = $newEid + 1
+                $script:vaultStore.entries.Add([PSCustomObject]@{
+                        id           = $newEid
+                        group_id     = $mappedGid
+                        title        = (Protect-FieldBox -PlainText ([string]$e.title) -Key $script:aesKey)
+                        username     = (Protect-FieldBox -PlainText ([string]$e.username) -Key $script:aesKey)
+                        password     = (Protect-FieldBox -PlainText ([string]$e.password) -Key $script:aesKey)
+                        url          = (Protect-FieldBox -PlainText ([string]$e.url) -Key $script:aesKey)
+                        totp         = (Protect-FieldBox -PlainText ([string]$e.totp) -Key $script:aesKey)
+                        notes        = (Protect-FieldBox -PlainText ([string]$e.notes) -Key $script:aesKey)
+                        updated_at   = if ([string]::IsNullOrWhiteSpace([string]$e.updated_at)) { [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss") } else { [string]$e.updated_at }
+                        is_pinned    = if ($null -ne $e.is_pinned) { [int]$e.is_pinned } else { 0 }
+                        deleted_at   = if ([string]::IsNullOrWhiteSpace([string]$e.deleted_at)) { $null } else { [string]$e.deleted_at }
+                        history      = @()
+                        extra_fields = $efArr
+                        attachments  = $attArr
+                    })
+                $e.password = $null; $e.totp = $null; $e.username = $null; $e.notes = $null
+            }
+            Save-EncryptedVaultFile
+            Update-GroupTree -SelectGroupId $null
+            Update-Grid -Filter $txtSearch.Text
+            $statusLabel.Text = "Restored $($data.entries.Count) entries and $($data.groups.Count) groups from backup."
+            return
         }
 
-        foreach ($e in $data.entries) {
-            $mappedGid = if ($null -ne $e.group_id -and $oldToNewGroupId.ContainsKey([int]$e.group_id)) { [int]$oldToNewGroupId[[int]$e.group_id] } else { $null }
-            $efArr = @()
-            if ($null -ne $e.extra_fields) {
-                foreach ($ef in $e.extra_fields) {
-                    $efArr += [PSCustomObject]@{ name = (Protect-FieldBox -PlainText ([string]$ef.name) -Key $script:aesKey); value = (Protect-FieldBox -PlainText ([string]$ef.value) -Key $script:aesKey) }
-                }
+        $tx = $script:conn.BeginTransaction()
+        try {
+            if ($modeChoice -eq [System.Windows.Forms.DialogResult]::No) {
+                $delA = $script:conn.CreateCommand(); $delA.Transaction = $tx; $delA.CommandText = "DELETE FROM entry_attachments;"; $delA.ExecuteNonQuery() | Out-Null
+                $delF = $script:conn.CreateCommand(); $delF.Transaction = $tx; $delF.CommandText = "DELETE FROM entry_fields;"; $delF.ExecuteNonQuery() | Out-Null
+                $delH = $script:conn.CreateCommand(); $delH.Transaction = $tx; $delH.CommandText = "DELETE FROM password_history;"; $delH.ExecuteNonQuery() | Out-Null
+                $delE = $script:conn.CreateCommand(); $delE.Transaction = $tx; $delE.CommandText = "DELETE FROM entries;"; $delE.ExecuteNonQuery() | Out-Null
+                $delG = $script:conn.CreateCommand(); $delG.Transaction = $tx; $delG.CommandText = "DELETE FROM groups;"; $delG.ExecuteNonQuery() | Out-Null
             }
-            $attArr = @()
-            if ($null -ne $e.attachments) {
-                foreach ($att in $e.attachments) {
-                    [byte[]]$rawBytes = [Convert]::FromBase64String([string]$att.data_base64)
-                    $attArr += [PSCustomObject]@{ name = (Protect-FieldBox -PlainText ([string]$att.name) -Key $script:aesKey); data = (Protect-BytesBox -PlainBytes $rawBytes -Key $script:aesKey) }
-                }
-            }
-            $newEid = [int]$script:vaultStore.nextEntryId
-            $script:vaultStore.nextEntryId = $newEid + 1
-            $script:vaultStore.entries.Add([PSCustomObject]@{
-                    id           = $newEid
-                    group_id     = $mappedGid
-                    title        = (Protect-FieldBox -PlainText ([string]$e.title) -Key $script:aesKey)
-                    username     = (Protect-FieldBox -PlainText ([string]$e.username) -Key $script:aesKey)
-                    password     = (Protect-FieldBox -PlainText ([string]$e.password) -Key $script:aesKey)
-                    url          = (Protect-FieldBox -PlainText ([string]$e.url) -Key $script:aesKey)
-                    totp         = (Protect-FieldBox -PlainText ([string]$e.totp) -Key $script:aesKey)
-                    notes        = (Protect-FieldBox -PlainText ([string]$e.notes) -Key $script:aesKey)
-                    updated_at   = if ([string]::IsNullOrWhiteSpace([string]$e.updated_at)) { [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss") } else { [string]$e.updated_at }
-                    is_pinned    = if ($null -ne $e.is_pinned) { [int]$e.is_pinned } else { 0 }
-                    deleted_at   = if ([string]::IsNullOrWhiteSpace([string]$e.deleted_at)) { $null } else { [string]$e.deleted_at }
-                    history      = @()
-                    extra_fields = $efArr
-                    attachments  = $attArr
-                })
-        }
-        Save-EncryptedVaultFile
-        Update-GroupTree -SelectGroupId $null
-        Update-Grid -Filter $txtSearch.Text
-        $statusLabel.Text = "Restored $($data.entries.Count) entries and $($data.groups.Count) groups from backup."
-        return
-    }
 
-    $tx = $script:conn.BeginTransaction()
-    try {
-        if ($modeChoice -eq [System.Windows.Forms.DialogResult]::No) {
-            $delA = $script:conn.CreateCommand(); $delA.Transaction = $tx; $delA.CommandText = "DELETE FROM entry_attachments;"; $delA.ExecuteNonQuery() | Out-Null
-            $delF = $script:conn.CreateCommand(); $delF.Transaction = $tx; $delF.CommandText = "DELETE FROM entry_fields;"; $delF.ExecuteNonQuery() | Out-Null
-            $delH = $script:conn.CreateCommand(); $delH.Transaction = $tx; $delH.CommandText = "DELETE FROM password_history;"; $delH.ExecuteNonQuery() | Out-Null
-            $delE = $script:conn.CreateCommand(); $delE.Transaction = $tx; $delE.CommandText = "DELETE FROM entries;"; $delE.ExecuteNonQuery() | Out-Null
-            $delG = $script:conn.CreateCommand(); $delG.Transaction = $tx; $delG.CommandText = "DELETE FROM groups;"; $delG.ExecuteNonQuery() | Out-Null
-        }
-
-        $oldToNewGroupId = @{}
-        $remainingGroups = New-Object System.Collections.Generic.List[object]
-        foreach ($g in $data.groups) { $remainingGroups.Add($g) }
-        $progressMade = $true
-        while ($remainingGroups.Count -gt 0 -and $progressMade) {
-            $progressMade = $false
-            for ($i = $remainingGroups.Count - 1; $i -ge 0; $i--) {
-                $g = $remainingGroups[$i]
-                $canInsert = ($null -eq $g.parent_id) -or ($oldToNewGroupId.ContainsKey([int]$g.parent_id))
-                if ($canInsert) {
-                    $newParentId = if ($null -eq $g.parent_id) { [DBNull]::Value } else { [int]$oldToNewGroupId[[int]$g.parent_id] }
-                    $soVal = if ($null -ne $g.sort_order) { [int]$g.sort_order } else { [int]$g.id }
-                    $encG = Protect-Secret -PlainText ([string]$g.name) -Key $script:aesKey
-                    $insG = $script:conn.CreateCommand()
-                    $insG.Transaction = $tx
-                    $insG.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (@pid, @n, @niv, @so); SELECT last_insert_rowid();"
-                    $insG.Parameters.AddWithValue("@pid", $newParentId) | Out-Null
-                    $insG.Parameters.AddWithValue("@n", $encG.Cipher) | Out-Null
-                    $insG.Parameters.AddWithValue("@niv", $encG.IV) | Out-Null
-                    $insG.Parameters.AddWithValue("@so", $soVal) | Out-Null
-                    $createdId = [int]$insG.ExecuteScalar()
-                    $oldToNewGroupId[[int]$g.id] = $createdId
-                    $remainingGroups.RemoveAt($i)
-                    $progressMade = $true
+            $oldToNewGroupId = @{}
+            $remainingGroups = New-Object System.Collections.Generic.List[object]
+            foreach ($g in $data.groups) { $remainingGroups.Add($g) }
+            $progressMade = $true
+            while ($remainingGroups.Count -gt 0 -and $progressMade) {
+                $progressMade = $false
+                for ($i = $remainingGroups.Count - 1; $i -ge 0; $i--) {
+                    $g = $remainingGroups[$i]
+                    $canInsert = ($null -eq $g.parent_id) -or ($oldToNewGroupId.ContainsKey([int]$g.parent_id))
+                    if ($canInsert) {
+                        $newParentId = if ($null -eq $g.parent_id) { [DBNull]::Value } else { [int]$oldToNewGroupId[[int]$g.parent_id] }
+                        $soVal = if ($null -ne $g.sort_order) { [int]$g.sort_order } else { [int]$g.id }
+                        $encG = Protect-Secret -PlainText ([string]$g.name) -Key $script:aesKey
+                        $insG = $script:conn.CreateCommand(); $insG.Transaction = $tx
+                        $insG.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (@pid, @n, @niv, @so); SELECT last_insert_rowid();"
+                        $insG.Parameters.AddWithValue("@pid", $newParentId) | Out-Null
+                        $insG.Parameters.AddWithValue("@n", $encG.Cipher) | Out-Null
+                        $insG.Parameters.AddWithValue("@niv", $encG.IV) | Out-Null
+                        $insG.Parameters.AddWithValue("@so", $soVal) | Out-Null
+                        $createdId = [int]$insG.ExecuteScalar()
+                        $oldToNewGroupId[[int]$g.id] = $createdId
+                        $remainingGroups.RemoveAt($i)
+                        $progressMade = $true
+                    }
                 }
             }
-        }
-        foreach ($g in $remainingGroups) {
-            $soVal = if ($null -ne $g.sort_order) { [int]$g.sort_order } else { [int]$g.id }
-            $encG = Protect-Secret -PlainText ([string]$g.name) -Key $script:aesKey
-            $insG = $script:conn.CreateCommand()
-            $insG.Transaction = $tx
-            $insG.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (NULL, @n, @niv, @so); SELECT last_insert_rowid();"
-            $insG.Parameters.AddWithValue("@n", $encG.Cipher) | Out-Null
-            $insG.Parameters.AddWithValue("@niv", $encG.IV) | Out-Null
-            $insG.Parameters.AddWithValue("@so", $soVal) | Out-Null
-            $oldToNewGroupId[[int]$g.id] = [int]$insG.ExecuteScalar()
-        }
-        foreach ($e in $data.entries) {
-            $mappedGid = if ($null -ne $e.group_id -and $oldToNewGroupId.ContainsKey([int]$e.group_id)) {
-                [int]$oldToNewGroupId[[int]$e.group_id]
+            foreach ($g in $remainingGroups) {
+                $soVal = if ($null -ne $g.sort_order) { [int]$g.sort_order } else { [int]$g.id }
+                $encG = Protect-Secret -PlainText ([string]$g.name) -Key $script:aesKey
+                $insG = $script:conn.CreateCommand(); $insG.Transaction = $tx
+                $insG.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (NULL, @n, @niv, @so); SELECT last_insert_rowid();"
+                $insG.Parameters.AddWithValue("@n", $encG.Cipher) | Out-Null
+                $insG.Parameters.AddWithValue("@niv", $encG.IV) | Out-Null
+                $insG.Parameters.AddWithValue("@so", $soVal) | Out-Null
+                $oldToNewGroupId[[int]$g.id] = [int]$insG.ExecuteScalar()
             }
-            else {
-                [DBNull]::Value
-            }
-            $encT = Protect-Secret -PlainText ([string]$e.title)    -Key $script:aesKey
-            $encU = Protect-Secret -PlainText ([string]$e.username) -Key $script:aesKey
-            $encP = Protect-Secret -PlainText ([string]$e.password) -Key $script:aesKey
-            $encUrl = Protect-Secret -PlainText ([string]$e.url)      -Key $script:aesKey
-            $encTotp = Protect-Secret -PlainText ([string]$e.totp)     -Key $script:aesKey
-            $encN = Protect-Secret -PlainText ([string]$e.notes)    -Key $script:aesKey
-            $pinVal = if ($null -ne $e.is_pinned) { [int]$e.is_pinned } else { 0 }
-            $delVal = if ([string]::IsNullOrWhiteSpace([string]$e.deleted_at)) { [DBNull]::Value } else { [string]$e.deleted_at }
-            $insE = $script:conn.CreateCommand()
-            $insE.Transaction = $tx
-            $insE.CommandText = @"
+            foreach ($e in $data.entries) {
+                $mappedGid = if ($null -ne $e.group_id -and $oldToNewGroupId.ContainsKey([int]$e.group_id)) { [int]$oldToNewGroupId[[int]$e.group_id] } else { [DBNull]::Value }
+                $encT = Protect-Secret -PlainText ([string]$e.title) -Key $script:aesKey
+                $encU = Protect-Secret -PlainText ([string]$e.username) -Key $script:aesKey
+                $encP = Protect-Secret -PlainText ([string]$e.password) -Key $script:aesKey
+                $encUrl = Protect-Secret -PlainText ([string]$e.url) -Key $script:aesKey
+                $encTotp = Protect-Secret -PlainText ([string]$e.totp) -Key $script:aesKey
+                $encN = Protect-Secret -PlainText ([string]$e.notes) -Key $script:aesKey
+                $pinVal = if ($null -ne $e.is_pinned) { [int]$e.is_pinned } else { 0 }
+                $delVal = if ([string]::IsNullOrWhiteSpace([string]$e.deleted_at)) { [DBNull]::Value } else { [string]$e.deleted_at }
+                $insE = $script:conn.CreateCommand(); $insE.Transaction = $tx
+                $insE.CommandText = @"
 INSERT INTO entries (group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv, is_pinned, deleted_at)
 VALUES (@gid, @t, @tiv, @u, @uiv, @p, @piv, @url, @urliv, @totp, @totpiv, @n, @niv, @pin, @del);
 SELECT last_insert_rowid();
 "@
-            $insE.Parameters.AddWithValue("@gid", $mappedGid)       | Out-Null
-            $insE.Parameters.AddWithValue("@t", $encT.Cipher)     | Out-Null
-            $insE.Parameters.AddWithValue("@tiv", $encT.IV)         | Out-Null
-            $insE.Parameters.AddWithValue("@u", $encU.Cipher)     | Out-Null
-            $insE.Parameters.AddWithValue("@uiv", $encU.IV)         | Out-Null
-            $insE.Parameters.AddWithValue("@p", $encP.Cipher)     | Out-Null
-            $insE.Parameters.AddWithValue("@piv", $encP.IV)         | Out-Null
-            $insE.Parameters.AddWithValue("@url", $encUrl.Cipher)   | Out-Null
-            $insE.Parameters.AddWithValue("@urliv", $encUrl.IV)       | Out-Null
-            $insE.Parameters.AddWithValue("@totp", $encTotp.Cipher)  | Out-Null
-            $insE.Parameters.AddWithValue("@totpiv", $encTotp.IV)      | Out-Null
-            $insE.Parameters.AddWithValue("@n", $encN.Cipher)     | Out-Null
-            $insE.Parameters.AddWithValue("@niv", $encN.IV)         | Out-Null
-            $insE.Parameters.AddWithValue("@pin", $pinVal)          | Out-Null
-            $insE.Parameters.AddWithValue("@del", $delVal)          | Out-Null
-            $restoredEntryId = [int]$insE.ExecuteScalar()
-            if ($null -ne $e.extra_fields) {
-                foreach ($ef in $e.extra_fields) {
-                    $encFn = Protect-Secret -PlainText ([string]$ef.name)  -Key $script:aesKey
-                    $encFv = Protect-Secret -PlainText ([string]$ef.value) -Key $script:aesKey
-                    $insF = $script:conn.CreateCommand()
-                    $insF.Transaction = $tx
-                    $insF.CommandText = "INSERT INTO entry_fields (entry_id, field_name, name_iv, field_value, val_iv) VALUES (@eid, @fn, @niv, @fv, @viv);"
-                    $insF.Parameters.AddWithValue("@eid", $restoredEntryId) | Out-Null
-                    $insF.Parameters.AddWithValue("@fn", $encFn.Cipher)     | Out-Null
-                    $insF.Parameters.AddWithValue("@niv", $encFn.IV)        | Out-Null
-                    $insF.Parameters.AddWithValue("@fv", $encFv.Cipher)     | Out-Null
-                    $insF.Parameters.AddWithValue("@viv", $encFv.IV)        | Out-Null
-                    $insF.ExecuteNonQuery() | Out-Null
+                $insE.Parameters.AddWithValue("@gid", $mappedGid) | Out-Null; $insE.Parameters.AddWithValue("@t", $encT.Cipher) | Out-Null; $insE.Parameters.AddWithValue("@tiv", $encT.IV) | Out-Null
+                $insE.Parameters.AddWithValue("@u", $encU.Cipher) | Out-Null; $insE.Parameters.AddWithValue("@uiv", $encU.IV) | Out-Null; $insE.Parameters.AddWithValue("@p", $encP.Cipher) | Out-Null
+                $insE.Parameters.AddWithValue("@piv", $encP.IV) | Out-Null; $insE.Parameters.AddWithValue("@url", $encUrl.Cipher) | Out-Null; $insE.Parameters.AddWithValue("@urliv", $encUrl.IV) | Out-Null
+                $insE.Parameters.AddWithValue("@totp", $encTotp.Cipher) | Out-Null; $insE.Parameters.AddWithValue("@totpiv", $encTotp.IV) | Out-Null; $insE.Parameters.AddWithValue("@n", $encN.Cipher) | Out-Null
+                $insE.Parameters.AddWithValue("@niv", $encN.IV) | Out-Null; $insE.Parameters.AddWithValue("@pin", $pinVal) | Out-Null; $insE.Parameters.AddWithValue("@del", $delVal) | Out-Null
+                $restoredEntryId = [int]$insE.ExecuteScalar()
+
+                if ($null -ne $e.extra_fields) {
+                    foreach ($ef in $e.extra_fields) {
+                        $encFn = Protect-Secret -PlainText ([string]$ef.name) -Key $script:aesKey
+                        $encFv = Protect-Secret -PlainText ([string]$ef.value) -Key $script:aesKey
+                        $ef.value = $null
+                        $insF = $script:conn.CreateCommand(); $insF.Transaction = $tx
+                        $insF.CommandText = "INSERT INTO entry_fields (entry_id, field_name, name_iv, field_value, val_iv) VALUES (@eid, @fn, @niv, @fv, @viv);"
+                        $insF.Parameters.AddWithValue("@eid", $restoredEntryId) | Out-Null; $insF.Parameters.AddWithValue("@fn", $encFn.Cipher) | Out-Null
+                        $insF.Parameters.AddWithValue("@niv", $encFn.IV) | Out-Null; $insF.Parameters.AddWithValue("@fv", $encFv.Cipher) | Out-Null; $insF.Parameters.AddWithValue("@viv", $encFv.IV) | Out-Null
+                        $insF.ExecuteNonQuery() | Out-Null
+                    }
                 }
-            }
-            if ($null -ne $e.attachments) {
-                foreach ($att in $e.attachments) {
-                    [byte[]]$rawBytes = [Convert]::FromBase64String([string]$att.data_base64)
-                    $encAn = Protect-Secret -PlainText ([string]$att.name) -Key $script:aesKey
-                    $encAd = Protect-Bytes -PlainBytes $rawBytes -Key $script:aesKey
-                    $insA = $script:conn.CreateCommand()
-                    $insA.Transaction = $tx
-                    $insA.CommandText = "INSERT INTO entry_attachments (entry_id, file_name, name_iv, file_data, data_iv, file_size) VALUES (@eid, @fn, @niv, @fd, @div, @fsz);"
-                    $insA.Parameters.AddWithValue("@eid", $restoredEntryId)  | Out-Null
-                    $insA.Parameters.AddWithValue("@fn", $encAn.Cipher)      | Out-Null
-                    $insA.Parameters.AddWithValue("@niv", $encAn.IV)         | Out-Null
-                    $insA.Parameters.AddWithValue("@fd", $encAd.Cipher)      | Out-Null
-                    $insA.Parameters.AddWithValue("@div", $encAd.IV)         | Out-Null
-                    $insA.Parameters.AddWithValue("@fsz", $rawBytes.Length)  | Out-Null
-                    $insA.ExecuteNonQuery() | Out-Null
+                if ($null -ne $e.attachments) {
+                    foreach ($att in $e.attachments) {
+                        [byte[]]$rawBytes = [Convert]::FromBase64String([string]$att.data_base64)
+                        try {
+                            $encAn = Protect-Secret -PlainText ([string]$att.name) -Key $script:aesKey
+                            $encAd = Protect-Bytes -PlainBytes $rawBytes -Key $script:aesKey
+                            $insA = $script:conn.CreateCommand(); $insA.Transaction = $tx
+                            $insA.CommandText = "INSERT INTO entry_attachments (entry_id, file_name, name_iv, file_data, data_iv, file_size) VALUES (@eid, @fn, @niv, @fd, @div, @fsz);"
+                            $insA.Parameters.AddWithValue("@eid", $restoredEntryId) | Out-Null; $insA.Parameters.AddWithValue("@fn", $encAn.Cipher) | Out-Null
+                            $insA.Parameters.AddWithValue("@niv", $encAn.IV) | Out-Null; $insA.Parameters.AddWithValue("@fd", $encAd.Cipher) | Out-Null
+                            $insA.Parameters.AddWithValue("@div", $encAd.IV) | Out-Null; $insA.Parameters.AddWithValue("@fsz", $rawBytes.Length) | Out-Null
+                            $insA.ExecuteNonQuery() | Out-Null
+                        }
+                        finally {
+                            if ($rawBytes.Length -gt 0) { [Array]::Clear($rawBytes, 0, $rawBytes.Length) }
+                            $att.data_base64 = $null
+                        }
+                    }
                 }
+                $e.password = $null; $e.totp = $null; $e.username = $null; $e.notes = $null
             }
+            $tx.Commit()
+            Update-GroupTree -SelectGroupId $null
+            Update-Grid -Filter $txtSearch.Text
+            $statusLabel.Text = "Restored $($data.entries.Count) entries and $($data.groups.Count) groups from backup."
         }
-        $tx.Commit()
-        Update-GroupTree -SelectGroupId $null
-        Update-Grid -Filter $txtSearch.Text
-        $statusLabel.Text = "Restored $($data.entries.Count) entries and $($data.groups.Count) groups from backup."
+        catch {
+            $tx.Rollback()
+            [System.Windows.Forms.MessageBox]::Show("Database error during restore. Changes rolled back.`n$($PSItem.Exception.Message)", "Restore Error", "OK", "Error") | Out-Null
+        }
     }
-    catch {
-        $tx.Rollback()
-        [System.Windows.Forms.MessageBox]::Show("Database error during restore. Changes rolled back.`n$($PSItem.Exception.Message)", "Restore Error", "OK", "Error") | Out-Null
+    finally {
+        $jsonText = $null
+        if ($null -ne $data) {
+            if ($null -ne $data.entries) {
+                foreach ($e in $data.entries) { $e.password = $null; $e.totp = $null; $e.username = $null; $e.notes = $null }
+            }
+            $data = $null
+        }
+        [System.GC]::Collect()
     }
 }
+
+
 $changeMasterAction = {
     $t = Get-Theme
     $cpForm = New-Object System.Windows.Forms.Form
@@ -6942,6 +9281,7 @@ $changeMasterAction = {
     $cpForm.Font = $uiFont
     $cpForm.BackColor = $t.Bg
     $cpForm.ForeColor = $t.Text
+
     $cpHeader = New-Object System.Windows.Forms.Panel
     $cpHeader.Location = "0,0"
     $cpHeader.Size = "410,40"
@@ -6953,6 +9293,7 @@ $changeMasterAction = {
             $pen.Dispose()
         })
     $cpForm.Controls.Add($cpHeader)
+
     $lblCpHdr = New-Object System.Windows.Forms.Label
     $lblCpHdr.Text = "Change Master Password & Re-Encrypt Vault"
     $lblCpHdr.Font = $uiFontBold
@@ -6960,309 +9301,50 @@ $changeMasterAction = {
     $lblCpHdr.Location = "18,10"
     $lblCpHdr.Size = "360,20"
     $cpHeader.Controls.Add($lblCpHdr)
+
     $lblCur = New-Object System.Windows.Forms.Label; $lblCur.Text = "Current Password:"; $lblCur.Location = "18,58"; $lblCur.Size = "130,20"; $lblCur.ForeColor = $t.Muted
     $txtCur = New-Object System.Windows.Forms.TextBox; $txtCur.Location = "152,55"; $txtCur.Size = "220,24"; $txtCur.UseSystemPasswordChar = $true; $txtCur.BorderStyle = "FixedSingle"; $txtCur.BackColor = $t.Surface; $txtCur.ForeColor = $t.Text
     $lblNew = New-Object System.Windows.Forms.Label; $lblNew.Text = "New Password:"; $lblNew.Location = "18,98"; $lblNew.Size = "130,20"; $lblNew.ForeColor = $t.Muted
     $txtNew = New-Object System.Windows.Forms.TextBox; $txtNew.Location = "152,95"; $txtNew.Size = "220,24"; $txtNew.UseSystemPasswordChar = $true; $txtNew.BorderStyle = "FixedSingle"; $txtNew.BackColor = $t.Surface; $txtNew.ForeColor = $t.Text
     $lblCnf = New-Object System.Windows.Forms.Label; $lblCnf.Text = "Confirm New:"; $lblCnf.Location = "18,138"; $lblCnf.Size = "130,20"; $lblCnf.ForeColor = $t.Muted
     $txtCnf = New-Object System.Windows.Forms.TextBox; $txtCnf.Location = "152,135"; $txtCnf.Size = "220,24"; $txtCnf.UseSystemPasswordChar = $true; $txtCnf.BorderStyle = "FixedSingle"; $txtCnf.BackColor = $t.Surface; $txtCnf.ForeColor = $t.Text
+
     $btnOk = New-Object System.Windows.Forms.Button; $btnOk.Text = "Re-Encrypt Vault"; $btnOk.Location = "162,184"; $btnOk.Size = "122,32"; $btnOk.DialogResult = "OK"
     Style-DialogButton -Btn $btnOk -Role "Primary"
     $btnCan = New-Object System.Windows.Forms.Button; $btnCan.Text = "Cancel"; $btnCan.Location = "292,184"; $btnCan.Size = "80,32"; $btnCan.DialogResult = "Cancel"
     Style-DialogButton -Btn $btnCan -Role "Default"
+
     $cpForm.Controls.AddRange(@($lblCur, $txtCur, $lblNew, $txtNew, $lblCnf, $txtCnf, $btnOk, $btnCan))
     $cpForm.AcceptButton = $btnOk
     $cpForm.CancelButton = $btnCan
-    Register-UnsavedCloseGuard -Form $cpForm -SaveButton $btnOk -PromptTitle "Unsaved Password Change"
-    -PromptMessage "You have entered password changes that have not been applied.nnRe-encrypt vault with the new password before closing?" -IsDirtyScript { (-not [string]::IsNullOrEmpty($txtCur.Text) -or -not [string]::IsNullOrEmpty($txtNew.Text) -or -not [string]::IsNullOrEmpty($txtCnf.Text)) }
-    -ValidateScript {
-        if ([string]::IsNullOrWhiteSpace($txtNew.Text)) {
-            [System.Windows.Forms.MessageBox]::Show("New password cannot be empty.", "Invalid Input", "OK", "Warning") | Out-Null
-            return $false
+
+    Register-UnsavedCloseGuard -Form $cpForm -SaveButton $btnOk -PromptTitle "Unsaved Password Change" `
+        -PromptMessage "You have entered password changes that have not been applied.`n`nRe-encrypt vault with the new password before closing?" `
+        -IsDirtyScript { (-not [string]::IsNullOrEmpty($txtCur.Text) -or -not [string]::IsNullOrEmpty($txtNew.Text) -or -not [string]::IsNullOrEmpty($txtCnf.Text)) } `
+        -ValidateScript {
+            if ([string]::IsNullOrWhiteSpace($txtNew.Text)) {
+                [System.Windows.Forms.MessageBox]::Show("New password cannot be empty.", "Invalid Input", "OK", "Warning") | Out-Null
+                return $false
+            }
+            if ($txtNew.Text -ne $txtCnf.Text) {
+                [System.Windows.Forms.MessageBox]::Show("New passwords do not match.", "Mismatch", "OK", "Warning") | Out-Null
+                return $false
+            }
+            return $true
         }
-        if ($txtNew.Text -ne $txtCnf.Text) {
-            [System.Windows.Forms.MessageBox]::Show("New passwords do not match.", "Mismatch", "OK", "Warning") | Out-Null
-            return $false
+
+    try {
+        if ($cpForm.ShowDialog() -ne "OK") { return }
+
+        if (Invoke-VaultRekey -CurrentPassword $txtCur.Text -NewPassword $txtNew.Text) {
+            $statusLabel.Text = "Master password changed and vault re-encrypted with HMAC-SHA256."
+            [System.Windows.Forms.MessageBox]::Show("Master Password, cert file, and entire vault re-encrypted successfully.", "Success", "OK", "Information") | Out-Null
         }
-        return $true
-    }
-    if ($cpForm.ShowDialog() -ne "OK") {
-        $txtCur.Clear()
-        $txtNew.Clear()
-        $txtCnf.Clear()
-        $cpForm.Dispose()
-        return
-    }
-    if ($script:vaultMode -eq "File") {
-        [byte[]]$verifyKey = Get-DerivedKey -Password $txtCur.Text -Salt $script:vaultSalt
-        $diff = 0
-        for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($script:aesKey[$i] -bxor $verifyKey[$i]) }
-        [Array]::Clear($verifyKey, 0, $verifyKey.Length)
-        if ($diff -ne 0) {
+        else {
             [System.Windows.Forms.MessageBox]::Show("Current Master Password is incorrect.", "Access Denied", "OK", "Error") | Out-Null
-            $txtCur.Clear(); $txtNew.Clear(); $txtCnf.Clear(); $cpForm.Dispose()
-            return
         }
-        $newSalt = New-Object byte[] 16
-        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($newSalt)
-        [byte[]]$newKey = Get-DerivedKey -Password $txtNew.Text -Salt $newSalt
-        foreach ($g in $script:vaultStore.groups) {
-            $pName = Unprotect-FieldBox -Box $g.name -Key $script:aesKey
-            $g.name = (Protect-FieldBox -PlainText $pName -Key $newKey)
-        }
-        foreach ($e in $script:vaultStore.entries) {
-            $e.title = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.title -Key $script:aesKey) -Key $newKey)
-            $e.username = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.username -Key $script:aesKey) -Key $newKey)
-            $e.password = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.password -Key $script:aesKey) -Key $newKey)
-            $e.url = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.url -Key $script:aesKey) -Key $newKey)
-            $e.totp = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.totp -Key $script:aesKey) -Key $newKey)
-            $e.notes = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $e.notes -Key $script:aesKey) -Key $newKey)
-            foreach ($h in $e.history) {
-                $h.password = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $h.password -Key $script:aesKey) -Key $newKey)
-            }
-            foreach ($ef in $e.extra_fields) {
-                $ef.name = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $ef.name -Key $script:aesKey) -Key $newKey)
-                $ef.value = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $ef.value -Key $script:aesKey) -Key $newKey)
-            }
-            foreach ($att in $e.attachments) {
-                $att.name = (Protect-FieldBox -PlainText (Unprotect-FieldBox -Box $att.name -Key $script:aesKey) -Key $newKey)
-                [byte[]]$rawB = Unprotect-BytesBox -Box $att.data -Key $script:aesKey
-                $att.data = (Protect-BytesBox -PlainBytes $rawB -Key $newKey)
-            }
-        }
-        Save-EncryptedBase64PfxFile -Cert $script:vaultCert -Password $txtNew.Text -AesKey $newKey -OutFile $CertPath
-        [Array]::Clear($script:aesKey, 0, $script:aesKey.Length)
-        $script:aesKey = $newKey
-        $script:vaultSalt = $newSalt
-        Save-EncryptedVaultFile
-        $statusLabel.Text = "Master password changed! Dual-re-encrypted $($script:vaultStore.entries.Count) entries, $($script:vaultStore.groups.Count) groups, and cert file."
-        [System.Windows.Forms.MessageBox]::Show("Master Password, cert file, and entire .vault file re-encrypted successfully.", "Success", "OK", "Information") | Out-Null
-        $txtCur.Clear(); $txtNew.Clear(); $txtCnf.Clear(); $cpForm.Dispose()
-        return
-    }
-    $cmd = $script:conn.CreateCommand()
-    $cmd.CommandText = "SELECT salt, verifier, ver_iv FROM meta WHERE id = 1;"
-    $r = $cmd.ExecuteReader()
-    if (-not $r.Read()) {
-        $r.Close()
-        $txtCur.Clear()
-        $txtNew.Clear()
-        $txtCnf.Clear()
-        $cpForm.Dispose()
-        return
-    }
-    [byte[]]$curSalt = $r["salt"]
-    [byte[]]$curVer = $r["verifier"]
-    [byte[]]$curIv = $r["ver_iv"]
-    $r.Close()
-
-    [byte[]]$verifyKey = Get-DerivedKey -Password $txtCur.Text -Salt $curSalt
-    $verified = $false
-    try {
-        if ((Unprotect-Secret -Cipher $curVer -IV $curIv -Key $verifyKey) -eq "VAULT_OK") {
-            $verified = $true
-        }
-    }
-    catch { }
-    [Array]::Clear($verifyKey, 0, $verifyKey.Length)
-
-    if (-not $verified) {
-        [System.Windows.Forms.MessageBox]::Show("Current Master Password is incorrect.", "Access Denied", "OK", "Error") | Out-Null
-        $txtCur.Clear()
-        $txtNew.Clear()
-        $txtCnf.Clear()
-        $cpForm.Dispose()
-        return
-    }
-
-    $newSalt = New-Object byte[] 16
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($newSalt)
-    [byte[]]$newKey = Get-DerivedKey -Password $txtNew.Text -Salt $newSalt
-    $newVerEnc = Protect-Secret -PlainText "VAULT_OK" -Key $newKey
-
-    $allEntries = @()
-    $readCmd = $script:conn.CreateCommand()
-    $readCmd.CommandText = "SELECT id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv FROM entries;"
-    $er = $readCmd.ExecuteReader()
-    while ($er.Read()) {
-        $plainUrl = if ($er["url"] -is [DBNull] -or $er["url_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$er["url"]) -IV ([byte[]]$er["url_iv"]) -Key $script:aesKey }
-        $plainTotp = if ($er["totp_secret"] -is [DBNull] -or $er["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$er["totp_secret"]) -IV ([byte[]]$er["totp_iv"]) -Key $script:aesKey }
-        $allEntries += [PSCustomObject]@{
-            Id        = $er["id"]
-            PlainTit  = Unprotect-Secret -Cipher ([byte[]]$er["title"]) -IV ([byte[]]$er["title_iv"]) -Key $script:aesKey
-            PlainUsr  = Unprotect-Secret -Cipher ([byte[]]$er["username"]) -IV ([byte[]]$er["user_iv"]) -Key $script:aesKey
-            PlainPass = Unprotect-Secret -Cipher ([byte[]]$er["encrypted_password"]) -IV ([byte[]]$er["iv"]) -Key $script:aesKey
-            PlainUrl  = $plainUrl
-            PlainTotp = $plainTotp
-            PlainNote = Unprotect-Secret -Cipher ([byte[]]$er["notes"]) -IV ([byte[]]$er["notes_iv"]) -Key $script:aesKey
-        }
-    }
-    $er.Close()
-
-    $allGroups = @()
-    $grpReadCmd = $script:conn.CreateCommand()
-    $grpReadCmd.CommandText = "SELECT id, name, name_iv FROM groups;"
-    $gr = $grpReadCmd.ExecuteReader()
-    while ($gr.Read()) {
-        $allGroups += [PSCustomObject]@{
-            Id        = $gr["id"]
-            PlainName = Unprotect-Secret -Cipher ([byte[]]$gr["name"]) -IV ([byte[]]$gr["name_iv"]) -Key $script:aesKey
-        }
-    }
-    $gr.Close()
-
-    $allHist = @()
-    $histReadCmd = $script:conn.CreateCommand()
-    $histReadCmd.CommandText = "SELECT id, encrypted_password, iv FROM password_history;"
-    $hr = $histReadCmd.ExecuteReader()
-    while ($hr.Read()) {
-        $allHist += [PSCustomObject]@{
-            Id        = $hr["id"]
-            PlainPass = Unprotect-Secret -Cipher ([byte[]]$hr["encrypted_password"]) -IV ([byte[]]$hr["iv"]) -Key $script:aesKey
-        }
-    }
-    $hr.Close()
-
-    $allFields = @()
-    $fldReadCmd = $script:conn.CreateCommand()
-    $fldReadCmd.CommandText = "SELECT id, field_name, name_iv, field_value, val_iv FROM entry_fields;"
-    $fr = $fldReadCmd.ExecuteReader()
-    while ($fr.Read()) {
-        $allFields += [PSCustomObject]@{
-            Id        = $fr["id"]
-            PlainName = Unprotect-Secret -Cipher ([byte[]]$fr["field_name"]) -IV ([byte[]]$fr["name_iv"]) -Key $script:aesKey
-            PlainVal  = Unprotect-Secret -Cipher ([byte[]]$fr["field_value"]) -IV ([byte[]]$fr["val_iv"]) -Key $script:aesKey
-        }
-    }
-    $fr.Close()
-
-    $allAtts = @()
-    $attReadCmd = $script:conn.CreateCommand()
-    $attReadCmd.CommandText = "SELECT id, file_name, name_iv, file_data, data_iv FROM entry_attachments;"
-    $ar = $attReadCmd.ExecuteReader()
-    while ($ar.Read()) {
-        $allAtts += [PSCustomObject]@{
-            Id        = $ar["id"]
-            PlainName = Unprotect-Secret -Cipher ([byte[]]$ar["file_name"]) -IV ([byte[]]$ar["name_iv"]) -Key $script:aesKey
-            PlainData = Unprotect-Bytes -Cipher ([byte[]]$ar["file_data"]) -IV ([byte[]]$ar["data_iv"]) -Key $script:aesKey
-        }
-    }
-    $ar.Close()
-
-    $tx = $script:conn.BeginTransaction()
-    try {
-        foreach ($item in $allEntries) {
-            $encT = Protect-Secret -PlainText $item.PlainTit  -Key $newKey
-            $encU = Protect-Secret -PlainText $item.PlainUsr  -Key $newKey
-            $encP = Protect-Secret -PlainText $item.PlainPass -Key $newKey
-            $encUrl = Protect-Secret -PlainText $item.PlainUrl  -Key $newKey
-            $encTotp = Protect-Secret -PlainText $item.PlainTotp -Key $newKey
-            $encN = Protect-Secret -PlainText $item.PlainNote -Key $newKey
-            $item.PlainTit = $null
-            $item.PlainUsr = $null
-            $item.PlainPass = $null
-            $item.PlainUrl = $null
-            $item.PlainTotp = $null
-            $item.PlainNote = $null
-            $updCmd = $script:conn.CreateCommand()
-            $updCmd.Transaction = $tx
-            $updCmd.CommandText = @"
-UPDATE entries
-SET title = @t, title_iv = @tiv,
-username = @u, user_iv = @uiv,
-encrypted_password = @p, iv = @piv,
-url = @url, url_iv = @urliv,
-totp_secret = @totp, totp_iv = @totpiv,
-notes = @n, notes_iv = @niv
-WHERE id = @id;
-"@
-            $updCmd.Parameters.AddWithValue("@t", $encT.Cipher)    | Out-Null
-            $updCmd.Parameters.AddWithValue("@tiv", $encT.IV)        | Out-Null
-            $updCmd.Parameters.AddWithValue("@u", $encU.Cipher)    | Out-Null
-            $updCmd.Parameters.AddWithValue("@uiv", $encU.IV)        | Out-Null
-            $updCmd.Parameters.AddWithValue("@p", $encP.Cipher)    | Out-Null
-            $updCmd.Parameters.AddWithValue("@piv", $encP.IV)        | Out-Null
-            $updCmd.Parameters.AddWithValue("@url", $encUrl.Cipher)  | Out-Null
-            $updCmd.Parameters.AddWithValue("@urliv", $encUrl.IV)      | Out-Null
-            $updCmd.Parameters.AddWithValue("@totp", $encTotp.Cipher) | Out-Null
-            $updCmd.Parameters.AddWithValue("@totpiv", $encTotp.IV)     | Out-Null
-            $updCmd.Parameters.AddWithValue("@n", $encN.Cipher)    | Out-Null
-            $updCmd.Parameters.AddWithValue("@niv", $encN.IV)        | Out-Null
-            $updCmd.Parameters.AddWithValue("@id", $item.Id)        | Out-Null
-            $updCmd.ExecuteNonQuery() | Out-Null
-        }
-        foreach ($gItem in $allGroups) {
-            $encG = Protect-Secret -PlainText $gItem.PlainName -Key $newKey
-            $gItem.PlainName = $null
-            $gUpdCmd = $script:conn.CreateCommand()
-            $gUpdCmd.Transaction = $tx
-            $gUpdCmd.CommandText = "UPDATE groups SET name = @n, name_iv = @niv WHERE id = @id;"
-            $gUpdCmd.Parameters.AddWithValue("@n", $encG.Cipher) | Out-Null
-            $gUpdCmd.Parameters.AddWithValue("@niv", $encG.IV)     | Out-Null
-            $gUpdCmd.Parameters.AddWithValue("@id", $gItem.Id)    | Out-Null
-            $gUpdCmd.ExecuteNonQuery() | Out-Null
-        }
-        foreach ($hItem in $allHist) {
-            $encH = Protect-Secret -PlainText $hItem.PlainPass -Key $newKey
-            $hItem.PlainPass = $null
-            $hUpdCmd = $script:conn.CreateCommand()
-            $hUpdCmd.Transaction = $tx
-            $hUpdCmd.CommandText = "UPDATE password_history SET encrypted_password = @p, iv = @iv WHERE id = @id;"
-            $hUpdCmd.Parameters.AddWithValue("@p", $encH.Cipher) | Out-Null
-            $hUpdCmd.Parameters.AddWithValue("@iv", $encH.IV)     | Out-Null
-            $hUpdCmd.Parameters.AddWithValue("@id", $hItem.Id)    | Out-Null
-            $hUpdCmd.ExecuteNonQuery() | Out-Null
-        }
-        foreach ($fItem in $allFields) {
-            $encFn = Protect-Secret -PlainText $fItem.PlainName -Key $newKey
-            $encFv = Protect-Secret -PlainText $fItem.PlainVal  -Key $newKey
-            $fItem.PlainName = $null
-            $fItem.PlainVal = $null
-            $fUpdCmd = $script:conn.CreateCommand()
-            $fUpdCmd.Transaction = $tx
-            $fUpdCmd.CommandText = "UPDATE entry_fields SET field_name = @fn, name_iv = @niv, field_value = @fv, val_iv = @viv WHERE id = @id;"
-            $fUpdCmd.Parameters.AddWithValue("@fn", $encFn.Cipher) | Out-Null
-            $fUpdCmd.Parameters.AddWithValue("@niv", $encFn.IV)     | Out-Null
-            $fUpdCmd.Parameters.AddWithValue("@fv", $encFv.Cipher) | Out-Null
-            $fUpdCmd.Parameters.AddWithValue("@viv", $encFv.IV)     | Out-Null
-            $fUpdCmd.Parameters.AddWithValue("@id", $fItem.Id)     | Out-Null
-            $fUpdCmd.ExecuteNonQuery() | Out-Null
-        }
-        foreach ($aItem in $allAtts) {
-            $encAn = Protect-Secret -PlainText $aItem.PlainName -Key $newKey
-            $encAd = Protect-Bytes -PlainBytes $aItem.PlainData -Key $newKey
-            $aItem.PlainName = $null
-            [Array]::Clear($aItem.PlainData, 0, $aItem.PlainData.Length)
-            $aItem.PlainData = $null
-            $aUpdCmd = $script:conn.CreateCommand()
-            $aUpdCmd.Transaction = $tx
-            $aUpdCmd.CommandText = "UPDATE entry_attachments SET file_name = @fn, name_iv = @niv, file_data = @fd, data_iv = @div WHERE id = @id;"
-            $aUpdCmd.Parameters.AddWithValue("@fn", $encAn.Cipher) | Out-Null
-            $aUpdCmd.Parameters.AddWithValue("@niv", $encAn.IV)    | Out-Null
-            $aUpdCmd.Parameters.AddWithValue("@fd", $encAd.Cipher) | Out-Null
-            $aUpdCmd.Parameters.AddWithValue("@div", $encAd.IV)    | Out-Null
-            $aUpdCmd.Parameters.AddWithValue("@id", $aItem.Id)     | Out-Null
-            $aUpdCmd.ExecuteNonQuery() | Out-Null
-        }
-        $metaCmd = $script:conn.CreateCommand()
-        $metaCmd.Transaction = $tx
-        $metaCmd.CommandText = "UPDATE meta SET salt = @salt, verifier = @ver, ver_iv = @iv WHERE id = 1;"
-        $metaCmd.Parameters.AddWithValue("@salt", $newSalt)          | Out-Null
-        $metaCmd.Parameters.AddWithValue("@ver", $newVerEnc.Cipher) | Out-Null
-        $metaCmd.Parameters.AddWithValue("@iv", $newVerEnc.IV)     | Out-Null
-        $metaCmd.ExecuteNonQuery() | Out-Null
-        Save-EncryptedBase64PfxFile -Cert $script:vaultCert -Password $txtNew.Text -AesKey $newKey -OutFile $CertPath
-        $tx.Commit()
-        [Array]::Clear($script:aesKey, 0, $script:aesKey.Length)
-        $script:aesKey = $newKey
-        $vacCmd = $script:conn.CreateCommand()
-        $vacCmd.CommandText = "VACUUM;"
-        $vacCmd.ExecuteNonQuery() | Out-Null
-        $statusLabel.Text = "Master password changed! Re-encrypted $($allEntries.Count) entries, $($allGroups.Count) groups, $($allHist.Count) history items, $($allAtts.Count) attachments, and cert file."
-        [System.Windows.Forms.MessageBox]::Show("Master Password, cert file, groups, password history, attachments, and all $($allEntries.Count) entries re-encrypted successfully.", "Success", "OK", "Information") | Out-Null
     }
     catch {
-        $tx.Rollback()
         [System.Windows.Forms.MessageBox]::Show("Failed to re-encrypt vault. Changes rolled back.`n$($PSItem.Exception.Message)", "Error", "OK", "Error") | Out-Null
     }
     finally {
@@ -7270,268 +9352,923 @@ WHERE id = @id;
         $txtNew.Clear()
         $txtCnf.Clear()
         $cpForm.Dispose()
+        [System.GC]::Collect()
     }
 }
+
 $tuneupVaultAction = {
     $fileInfo = Get-Item $VaultPath
     $beforeKB = [math]::Round($fileInfo.Length / 1KB, 2)
+    $issues = New-Object System.Collections.Generic.List[string]
+    $repairedOrphans = 0
+    $repairedLoops = 0
+    $trimmedHistory = 0
+
+    $purgedTrash = Invoke-AutoPurgeTrash
+
+    $certRestored = $false
+    if ([string]::IsNullOrWhiteSpace($CertPath) -or -not (Test-Path -LiteralPath $CertPath)) {
+        if ($null -ne $script:vaultCert -and -not [string]::IsNullOrWhiteSpace($CertPath)) {
+            $certPass = Show-TextPromptDialog -Title "Restore Missing Certificate" `
+                -LabelText "Certificate file is missing. Enter Master Password to restore it:" `
+                -IsPassword $true
+
+            if (-not [string]::IsNullOrWhiteSpace($certPass)) {
+                $isValidPass = $false
+                if ($script:vaultMode -eq "File") {
+                    [byte[]]$testKey = Get-DerivedKey -Password $certPass -Salt $script:vaultSalt
+                    $diff = 0
+                    for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($script:aesKey[$i] -bxor $testKey[$i]) }
+                    [Array]::Clear($testKey, 0, $testKey.Length)
+                    $isValidPass = ($diff -eq 0)
+                }
+                else {
+                    $mCmd = $script:conn.CreateCommand()
+                    $mCmd.CommandText = "SELECT salt, verifier, ver_iv FROM meta WHERE id = 1;"
+                    $mr = $mCmd.ExecuteReader()
+                    if ($mr.Read()) {
+                        [byte[]]$testKey = Get-DerivedKey -Password $certPass -Salt ([byte[]]$mr["salt"])
+                        try {
+                            $isValidPass = ((Unprotect-Secret -Cipher ([byte[]]$mr["verifier"]) -IV ([byte[]]$mr["ver_iv"]) -Key $testKey) -eq "VAULT_OK")
+                        }
+                        catch { }
+                        [Array]::Clear($testKey, 0, $testKey.Length)
+                    }
+                    $mr.Close()
+                }
+
+                if ($isValidPass) {
+                    Ensure-VaultDirectories
+                    Save-EncryptedBase64PfxFile -Cert $script:vaultCert -Password $certPass -AesKey $script:aesKey -OutFile $CertPath
+                    $certRestored = $true
+                }
+                else {
+                    $issues.Add("Certificate missing at '$CertPath' (auto-restore skipped: incorrect Master Password).")
+                }
+                $certPass = $null
+            }
+            else {
+                $issues.Add("Certificate missing at '$CertPath' (auto-restore cancelled by user).")
+            }			
+        }
+        else {
+            $issues.Add("Encrypted certificate file missing at: $CertPath")
+        }
+    }
+	if (-not $script:EnableWhfb -and (Test-Path -LiteralPath $script:WhfbKeyPath)) {
+		Remove-WhfbWrappedKey -InPath $script:WhfbKeyPath
+		$issues.Add("Removed orphaned Windows Hello cache (.whfb) because EnableWhfb is disabled.")
+	}
+
+    $passCounts = @{}
+    $weakCount = 0
+    $oldCount = 0
+    $nowUtc = [DateTime]::UtcNow
+
     if ($script:vaultMode -eq "File") {
+        [byte[]]$fb = [System.IO.File]::ReadAllBytes($VaultPath)
+        if ($fb.Length -ge 80) {
+            $s = New-Object byte[] 16; $iv = New-Object byte[] 16; $tag = New-Object byte[] 32
+            $cLen = $fb.Length - 64; $c = New-Object byte[] $cLen
+            [Buffer]::BlockCopy($fb, 0, $s, 0, 16)
+            [Buffer]::BlockCopy($fb, 16, $iv, 0, 16)
+            [Buffer]::BlockCopy($fb, 32, $tag, 0, 32)
+            [Buffer]::BlockCopy($fb, 64, $c, 0, $cLen)
+
+            $auth = New-Object byte[] (32 + $cLen)
+            [Buffer]::BlockCopy($s, 0, $auth, 0, 16)
+            [Buffer]::BlockCopy($iv, 0, $auth, 16, 16)
+            [Buffer]::BlockCopy($c, 0, $auth, 32, $cLen)
+
+            $hmac = New-Object System.Security.Cryptography.HMACSHA256 -ArgumentList (, $script:aesKey)
+            [byte[]]$calcTag = $hmac.ComputeHash($auth)
+            $hmac.Dispose()
+
+            $diff = 0
+            for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($tag[$i] -bxor $calcTag[$i]) }
+            if ($diff -ne 0) { $issues.Add("Disk HMAC-SHA256 mismatch detected prior to rewrite.") }
+        }
+        $grpById = @{}
+        foreach ($g in $script:vaultStore.groups) {
+            $grpById[[int]$g.id] = $g
+            try {
+                $null = Unprotect-FieldBox -Box $g.name -Key $script:aesKey
+            }
+            catch {
+                $issues.Add("Group #$($g.id) failed decryption check.")
+            }
+        }
+
+        foreach ($g in $script:vaultStore.groups) {
+            $gid = [int]$g.id
+            if ($null -ne $g.parent_id -and -not $grpById.ContainsKey([int]$g.parent_id)) {
+                $g.parent_id = $null
+                $repairedOrphans++
+                continue
+            }
+
+            $visited = New-Object System.Collections.Generic.HashSet[int]
+            [void]$visited.Add($gid)
+            $curr = $g
+            while ($null -ne $curr.parent_id) {
+                $pidInt = [int]$curr.parent_id
+                if (-not $grpById.ContainsKey($pidInt)) {
+                    $curr.parent_id = $null
+                    $repairedOrphans++
+                    break
+                }
+                if (-not $visited.Add($pidInt)) {
+                    $curr.parent_id = $null
+                    $repairedLoops++
+                    break
+                }
+                $curr = $grpById[$pidInt]
+            }
+        }
+
+        foreach ($e in $script:vaultStore.entries) {
+            if ($null -ne $e.group_id -and -not $grpById.ContainsKey([int]$e.group_id)) {
+                $e.group_id = $null
+                $repairedOrphans++
+            }
+            $histArr = @($e.history)
+            if ($MaxHistoryPerEntry -ge 0 -and $histArr.Count -gt $MaxHistoryPerEntry) {
+                $trimmedHistory += ($histArr.Count - $MaxHistoryPerEntry)
+                $e.history = if ($MaxHistoryPerEntry -eq 0) { @() } else { @($histArr | Select-Object -Last $MaxHistoryPerEntry) }
+            }
+            try {
+                $null = Unprotect-FieldBox -Box $e.title -Key $script:aesKey
+                $plainPass = Unprotect-FieldBox -Box $e.password -Key $script:aesKey
+                $isDeleted = -not [string]::IsNullOrWhiteSpace([string]$e.deleted_at)
+
+                if (-not $isDeleted) {
+                    if (-not [string]::IsNullOrEmpty($plainPass)) {
+                        if ($passCounts.ContainsKey($plainPass)) { $passCounts[$plainPass]++ } else { $passCounts[$plainPass] = 1 }
+                    }
+                    if ((Get-PasswordStrength -Password $plainPass).Entropy -lt 55) { $weakCount++ }
+
+                    $parsedDate = [DateTime]::MinValue
+                    if ($PasswordExpiryDays -gt 0 -and [DateTime]::TryParse([string]$e.updated_at, [ref]$parsedDate)) {
+                        if ([Math]::Floor(($nowUtc - $parsedDate.ToUniversalTime()).TotalDays) -ge $PasswordExpiryDays) { $oldCount++ }
+                    }
+                }
+                $plainPass = $null
+            }
+            catch {
+                $issues.Add("Entry #$($e.id) failed decryption check.")
+            }
+        }
+
         Save-EncryptedVaultFile
     }
     else {
+        $icCmd = $script:conn.CreateCommand()
+        $icCmd.CommandText = "PRAGMA integrity_check;"
+        $icRes = [string]$icCmd.ExecuteScalar()
+        if ($icRes -ne "ok") { $issues.Add("PRAGMA integrity_check: $icRes") }
+        $fixOrphGrp = $script:conn.CreateCommand()
+        $fixOrphGrp.CommandText = "UPDATE groups SET parent_id = NULL WHERE parent_id IS NOT NULL AND parent_id NOT IN (SELECT id FROM groups);"
+        $repairedOrphans += [int]$fixOrphGrp.ExecuteNonQuery()
+
+        $gRead = $script:conn.CreateCommand()
+        $gRead.CommandText = "SELECT id, parent_id, name, name_iv FROM groups;"
+        $gr = $gRead.ExecuteReader()
+        $parentMap = @{}
+        while ($gr.Read()) {
+            $gid = [int]$gr["id"]
+            $parentMap[$gid] = if ($gr["parent_id"] -is [DBNull]) { $null } else { [int]$gr["parent_id"] }
+            try {
+                $null = Unprotect-Secret -Cipher ([byte[]]$gr["name"]) -IV ([byte[]]$gr["name_iv"]) -Key $script:aesKey
+            }
+            catch {
+                $issues.Add("Group #$gid failed decryption check.")
+            }
+        }
+        $gr.Close()
+        $brokenGroupIds = New-Object System.Collections.Generic.HashSet[int]
+        foreach ($gid in @($parentMap.Keys)) {
+            $visited = New-Object System.Collections.Generic.HashSet[int]
+            [void]$visited.Add($gid)
+            $currId = $gid
+            while ($null -ne $parentMap[$currId]) {
+                $pidInt = [int]$parentMap[$currId]
+                if (-not $parentMap.ContainsKey($pidInt)) {
+                    [void]$brokenGroupIds.Add($currId)
+                    $parentMap[$currId] = $null
+                    break
+                }
+                if (-not $visited.Add($pidInt)) {
+                    [void]$brokenGroupIds.Add($currId)
+                    $parentMap[$currId] = $null
+                    $repairedLoops++
+                    break
+                }
+                $currId = $pidInt
+            }
+        }
+
+        foreach ($bgId in $brokenGroupIds) {
+            $brkCmd = $script:conn.CreateCommand()
+            $brkCmd.CommandText = "UPDATE groups SET parent_id = NULL WHERE id = @id;"
+            $brkCmd.Parameters.AddWithValue("@id", $bgId) | Out-Null
+            $brkCmd.ExecuteNonQuery() | Out-Null
+        }
+        $fixGrp = $script:conn.CreateCommand()
+        $fixGrp.CommandText = "UPDATE entries SET group_id = NULL WHERE group_id IS NOT NULL AND group_id NOT IN (SELECT id FROM groups);"
+        $repairedOrphans += [int]$fixGrp.ExecuteNonQuery()
+
+        foreach ($tbl in @("password_history", "entry_fields", "entry_attachments")) {
+            $delOrph = $script:conn.CreateCommand()
+            $delOrph.CommandText = "DELETE FROM $tbl WHERE entry_id NOT IN (SELECT id FROM entries);"
+            $repairedOrphans += [int]$delOrph.ExecuteNonQuery()
+        }
+        if ($MaxHistoryPerEntry -ge 0) {
+            $trimCmd = $script:conn.CreateCommand()
+            if ($MaxHistoryPerEntry -eq 0) {
+                $trimCmd.CommandText = "DELETE FROM password_history;"
+            }
+            else {
+                $trimCmd.CommandText = @"
+DELETE FROM password_history
+WHERE id NOT IN (
+    SELECT h1.id FROM password_history h1
+    WHERE (SELECT COUNT(*) FROM password_history h2 WHERE h2.entry_id = h1.entry_id AND h2.id >= h1.id) <= $MaxHistoryPerEntry
+);
+"@
+            }
+            $trimmedHistory += [int]$trimCmd.ExecuteNonQuery()
+        }
+        $legacyUnauthCount = 0
+        $chkCmd = $script:conn.CreateCommand()
+        $chkCmd.CommandText = "SELECT id, title, title_iv, encrypted_password, iv, updated_at, deleted_at FROM entries;"
+        $r = $chkCmd.ExecuteReader()
+        while ($r.Read()) {
+            try {
+                [byte[]]$encTitleBytes = [byte[]]$r["title"]
+                if ($encTitleBytes.Length -lt 48 -or (($encTitleBytes.Length - 32) % 16 -ne 0)) {
+                    $legacyUnauthCount++
+                }
+                $null = Unprotect-Secret -Cipher $encTitleBytes -IV ([byte[]]$r["title_iv"]) -Key $script:aesKey
+                $plainPass = Unprotect-Secret -Cipher ([byte[]]$r["encrypted_password"]) -IV ([byte[]]$r["iv"]) -Key $script:aesKey
+                $isDeleted = -not ($r["deleted_at"] -is [DBNull] -or [string]::IsNullOrWhiteSpace([string]$r["deleted_at"]))
+
+                if (-not $isDeleted) {
+                    if (-not [string]::IsNullOrEmpty($plainPass)) {
+                        if ($passCounts.ContainsKey($plainPass)) { $passCounts[$plainPass]++ } else { $passCounts[$plainPass] = 1 }
+                    }
+                    if ((Get-PasswordStrength -Password $plainPass).Entropy -lt 55) { $weakCount++ }
+
+                    $parsedDate = [DateTime]::MinValue
+                    if ($PasswordExpiryDays -gt 0 -and [DateTime]::TryParse([string]$r["updated_at"], [ref]$parsedDate)) {
+                        if ([Math]::Floor(($nowUtc - $parsedDate.ToUniversalTime()).TotalDays) -ge $PasswordExpiryDays) { $oldCount++ }
+                    }
+                }
+                $plainPass = $null
+            }
+            catch {
+                $issues.Add("Entry #$($r['id']) failed decryption check.")
+            }
+        }
+        $r.Close()
         $cmd = $script:conn.CreateCommand()
         $cmd.CommandText = "VACUUM;"
         $cmd.ExecuteNonQuery() | Out-Null
     }
+    $reusedCount = 0
+    foreach ($cnt in $passCounts.Values) {
+        if ($cnt -gt 1) { $reusedCount += $cnt }
+    }
+    $passCounts.Clear()
+
+    if ($repairedOrphans -gt 0 -or $repairedLoops -gt 0) {
+        Update-GroupTree -SelectGroupId $script:selectedGroupId
+    }
+    Update-Grid -Filter $txtSearch.Text
     $fileInfo.Refresh()
     $afterKB = [math]::Round($fileInfo.Length / 1KB, 2)
-    $statusLabel.Text = "Tuneup complete: $beforeKB KB -> $afterKB KB (deleted traces purged)."
+
+    $statusLabel.Text = "Tuneup complete: $beforeKB KB -> $afterKB KB | Purged: $purgedTrash | Orphans: $repairedOrphans | Loops: $repairedLoops | Issues: $($issues.Count)"
+    $reportHeader = if ($issues.Count -gt 0) {
+        "STATUS: WARNING - $($issues.Count) integrity issue(s) detected"
+    }
+    else {
+        "STATUS: HEALTHY - Vault passed all integrity & decryption checks"
+    }
+
+    $reportLines = New-Object System.Collections.Generic.List[string]
+    $reportLines.Add("MiniPass Vault Tuneup & Integrity Report")
+    $reportLines.Add("Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
+    $reportLines.Add("Vault: $VaultPath ($($script:vaultMode))")
+    $reportLines.Add($reportHeader)
+    $reportLines.Add(("-" * 58))
+    $reportLines.Add("Compaction & Maintenance:")
+    $reportLines.Add("  • File Size: $beforeKB KB -> $afterKB KB")
+    $reportLines.Add("  • Expired Trash Purged: $purgedTrash")
+    $reportLines.Add("  • Orphaned Links Cleaned: $repairedOrphans")
+    $reportLines.Add("  • Circular Group Loops Broken: $repairedLoops")
+    $reportLines.Add("  • Excess History Trimmed: $trimmedHistory")
+    if ($certRestored) {
+        $reportLines.Add("  • Missing Certificate Restored: $CertPath")
+    }
+	if ($legacyUnauthCount -gt 0) {
+        $reportLines.Add("  • Legacy Unauthenticated Rows: $legacyUnauthCount (run Change Master Password to upgrade all rows to HMAC-SHA256)")
+    }
+    $reportLines.Add("")
+    $reportLines.Add("Active Password Health:")
+    $reportLines.Add("  • Weak Passwords (< 55 bits): $weakCount")
+    $reportLines.Add("  • Reused Passwords: $reusedCount")
+    $reportLines.Add("  • Expired Passwords (>${PasswordExpiryDays}d): $oldCount")
+
+    if ($issues.Count -gt 0) {
+        $reportLines.Add("")
+        $reportLines.Add("Detected Integrity Issues:")
+        foreach ($iss in $issues) {
+            $reportLines.Add("  [!] $iss")
+        }
+    }
+
+        $fullReportText = $reportLines -join "`r`n"
+    $t = Get-Theme
+    $repForm = New-Object System.Windows.Forms.Form
+    $repForm.Text = "Vault Tuneup & Integrity Report"
+    $repForm.Size = New-Object System.Drawing.Size(650, 425)
+    $repForm.StartPosition = "CenterParent"
+    $repForm.FormBorderStyle = "FixedDialog"
+    $repForm.MaximizeBox = $false
+    $repForm.MinimizeBox = $false
+    $repForm.Font = $uiFont
+    $repForm.BackColor = $t.Bg
+    $repForm.ForeColor = $t.Text
+
+    $repHdr = New-Object System.Windows.Forms.Panel
+    $repHdr.Location = "0,0"; $repHdr.Size = "650,42"; $repHdr.BackColor = $t.HeaderBg
+    $repHdr.Add_Paint({
+            param($s, $e)
+            $pen = New-Object System.Drawing.Pen($t.Border, 1)
+            $e.Graphics.DrawLine($pen, 0, ($s.Height - 1), $s.Width, ($s.Height - 1))
+            $pen.Dispose()
+        })
+    $repForm.Controls.Add($repHdr)
+
+    $lblRepTitle = New-Object System.Windows.Forms.Label
+    $lblRepTitle.Text = if ($issues.Count -gt 0) { "Tuneup Complete — $($issues.Count) Integrity Issue(s) Found" } else { "Tuneup Complete — Vault Integrity Verified" }
+    $lblRepTitle.Font = $uiFontBold
+    $lblRepTitle.ForeColor = if ($issues.Count -gt 0) { [System.Drawing.Color]::FromArgb(248, 113, 113) } else { $t.AccentText }
+    $lblRepTitle.Location = "16,11"; $lblRepTitle.Size = "535,20"
+    $repHdr.Controls.Add($lblRepTitle)
+
+    $txtReport = New-Object System.Windows.Forms.TextBox
+    $txtReport.Location = "16,54"; $txtReport.Size = "602,270"
+    $txtReport.Multiline = $true; $txtReport.ReadOnly = $true; $txtReport.ScrollBars = "Vertical"
+    $txtReport.BorderStyle = "FixedSingle"; $txtReport.BackColor = $t.Surface; $txtReport.ForeColor = $t.Text
+    $txtReport.Font = New-Object System.Drawing.Font("Consolas", 9.5)
+    $txtReport.Text = $fullReportText
+    $txtReport.SelectionLength = 0
+
+    $btnCopyRep = New-Object System.Windows.Forms.Button
+    $btnCopyRep.Text = "Copy Report"
+    $btnCopyRep.Location = "16,336"; $btnCopyRep.Size = "102,32"
+    Style-DialogButton -Btn $btnCopyRep -Role $(if ($issues.Count -gt 0) { "Subtle" } else { "Default" })
+    $btnCopyRep.Add_Click({
+            [System.Windows.Forms.Clipboard]::SetText($fullReportText)
+            $btnCopyRep.Text = "Copied!"
+            $statusLabel.Text = "Copied tuneup report to clipboard."
+        })
+
+    $btnSaveRep = New-Object System.Windows.Forms.Button
+    $btnSaveRep.Text = "Save Report..."
+    $btnSaveRep.Location = "124,336"; $btnSaveRep.Size = "112,32"
+    Style-DialogButton -Btn $btnSaveRep -Role $(if ($issues.Count -gt 0) { "Primary" } else { "Default" })
+    $btnSaveRep.Add_Click({
+            $sfd = New-Object System.Windows.Forms.SaveFileDialog
+            $sfd.Title = "Save Vault Tuneup Report"
+            $sfd.Filter = "Text Report (*.txt)|*.txt|All Files (*.*)|*.*"
+            $sfd.FileName = "vault_tuneup_report_$(Get-Date -Format 'yyyyMMdd_HHmmss').txt"
+            if ($sfd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                Set-Content -Path $sfd.FileName -Value $fullReportText -Encoding UTF8
+                $statusLabel.Text = "Saved tuneup report to $($sfd.FileName)"
+            }
+        })
+
+    $btnViewWeak = New-Object System.Windows.Forms.Button
+    $btnViewWeak.Text = "View Weak / Reused"
+    $btnViewWeak.Location = "242,336"; $btnViewWeak.Size = "146,32"
+    $btnViewWeak.Visible = (($weakCount + $reusedCount) -gt 0)
+    Style-DialogButton -Btn $btnViewWeak -Role "Subtle"
+    $btnViewWeak.Add_Click({
+            $repForm.Close()
+            $txtSearch.Clear()
+            $script:showExpiredOnly = $false
+            $miViewExpired.Checked = $false
+            Update-GroupTree -SelectGroupId -5
+            Update-Grid -Filter ""
+            $statusLabel.Text = "Viewing Smart Filter: ⚠ Weak / Reused ($weakCount weak, $reusedCount reused)."
+        })
+	$btnUpgradeCrypto = New-Object System.Windows.Forms.Button
+    $btnUpgradeCrypto.Text = "Upgrade Encryption (Re-key)"
+    $btnUpgradeCrypto.Location = "394,336"; $btnUpgradeCrypto.Size = "138,32"
+    $btnUpgradeCrypto.Visible = ($legacyUnauthCount -gt 0)
+    Style-DialogButton -Btn $btnUpgradeCrypto -Role "Primary"
+    $btnUpgradeCrypto.Add_Click({
+            $pw = Show-TextPromptDialog -Title "Upgrade Vault Encryption" `
+                -LabelText "Enter your current Master Password to re-key all rows with HMAC-SHA256:" `
+                -IsPassword $true -Owner $repForm
+            if ([string]::IsNullOrWhiteSpace($pw)) { return }
+
+            try {
+                if (Invoke-VaultRekey -CurrentPassword $pw -NewPassword $pw) {
+                    $pw = $null
+                    $btnUpgradeCrypto.Visible = $false
+                    $txtReport.AppendText("`r`n`r`n[OK] All vault records re-keyed with a fresh salt and HMAC-SHA256 authentication.")
+                    $statusLabel.Text = "Vault re-keyed and upgraded to HMAC-SHA256 authentication."
+                    [System.Windows.Forms.MessageBox]::Show("All vault entries, groups, history, and attachments have been re-keyed with a fresh salt and HMAC-SHA256.", "Encryption Upgraded", "OK", "Information") | Out-Null
+                }
+                else {
+                    $pw = $null
+                    [System.Windows.Forms.MessageBox]::Show("Incorrect Master Password.", "Verification Failed", "OK", "Error") | Out-Null
+                }
+            }
+            catch {
+                $pw = $null
+                [System.Windows.Forms.MessageBox]::Show("Re-key failed: $($PSItem.Exception.Message)", "Re-key Error", "OK", "Error") | Out-Null
+            }
+        })
+
+    $btnCloseRep = New-Object System.Windows.Forms.Button
+    $btnCloseRep.Text = "Close"
+    $btnCloseRep.Location = "538,336"; $btnCloseRep.Size = "80,32"
+    $btnCloseRep.DialogResult = "Cancel"
+    Style-DialogButton -Btn $btnCloseRep -Role $(if ($issues.Count -gt 0) { "Default" } else { "Primary" })
+
+    $repForm.Controls.AddRange(@($txtReport, $btnCopyRep, $btnSaveRep, $btnViewWeak, $btnUpgradeCrypto, $btnCloseRep))
+    $repForm.CancelButton = $btnCloseRep
+    [void]$repForm.ShowDialog()
+    $repForm.Dispose()
 }
+
+$importKeePassXmlAction = {
+    $ofd = New-Object System.Windows.Forms.OpenFileDialog
+    $ofd.Title = "Import Passwords from KeePass XML (2.x)"
+    $ofd.Filter = "KeePass XML Files (*.xml)|*.xml|All Files (*.*)|*.*"
+    if ($ofd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+
+    [xml]$xmlDoc = $null
+    $rootGroup = $null
+    $tx = $null
+
+    try {
+        try {
+            $rawXml = Get-Content -Path $ofd.FileName -Raw -Encoding UTF8
+            $xmlDoc = [xml]$rawXml
+            $rawXml = $null
+        }
+        catch {
+            [System.Windows.Forms.MessageBox]::Show("Failed to parse KeePass XML file.`n$($PSItem.Exception.Message)", "XML Import Error", "OK", "Error") | Out-Null
+            return
+        }
+
+        $rootGroup = $xmlDoc.KeePassFile.Root.Group
+        if ($null -eq $rootGroup) {
+            [System.Windows.Forms.MessageBox]::Show("No <KeePassFile><Root><Group> structure found in XML.", "Invalid KeePass XML", "OK", "Warning") | Out-Null
+            return
+        }
+
+        $script:xmlImportedEntries = 0
+        $script:xmlImportedGroups  = 0
+        $nowIso = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss")
+
+        function Import-KeePassXmlGroupNode {
+            param(
+                [System.Xml.XmlElement]$GroupNode,
+                [object]$ParentGroupId,
+                [bool]$IsRootContainer = $false,
+                [object]$Transaction = $null
+            )
+
+            $currentGroupId = $ParentGroupId
+            $rawGrpName = [string]$GroupNode.Name
+            if (-not $IsRootContainer -and -not [string]::IsNullOrWhiteSpace($rawGrpName)) {
+                if ($rawGrpName -eq "Recycle Bin" -or $rawGrpName -eq "Backup") { return }
+
+                $cleanName = ($rawGrpName -replace '[^a-zA-Z0-9 _\-&\(\)]', ' ' -replace '\s+', ' ').Trim()
+                if ([string]::IsNullOrWhiteSpace($cleanName)) { $cleanName = "Imported Group" }
+                if ($cleanName.Length -gt 60) { $cleanName = $cleanName.Substring(0, 60).Trim() }
+                $existingId = $null
+                foreach ($gid in $script:groupNameMap.Keys) {
+                    $pMatch = (($null -eq $ParentGroupId -and $null -eq $script:groupParentMap[$gid]) -or
+                               ($null -ne $ParentGroupId -and $null -ne $script:groupParentMap[$gid] -and [int]$ParentGroupId -eq [int]$script:groupParentMap[$gid]))
+                    if ($pMatch -and $script:groupNameMap[$gid].Equals($cleanName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $existingId = [int]$gid
+                        break
+                    }
+                }
+
+                if ($null -ne $existingId) {
+                    $currentGroupId = $existingId
+                }
+                else {
+                    if ($script:vaultMode -eq "File") {
+                        $newGid = [int]$script:vaultStore.nextGroupId
+                        $script:vaultStore.nextGroupId = $newGid + 1
+                        $script:vaultStore.groups.Add([PSCustomObject]@{
+                            id         = $newGid
+                            parent_id  = $ParentGroupId
+                            name       = (Protect-FieldBox -PlainText $cleanName -Key $script:aesKey)
+                            sort_order = $newGid
+                        })
+                        $currentGroupId = $newGid
+                    }
+                    else {
+                        $encG = Protect-Secret -PlainText $cleanName -Key $script:aesKey
+                        $gCmd = $script:conn.CreateCommand()
+                        if ($null -ne $Transaction) { $gCmd.Transaction = $Transaction }
+                        if ($null -eq $ParentGroupId) {
+                            $gCmd.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (NULL, @n, @niv, COALESCE((SELECT MAX(sort_order) FROM groups WHERE parent_id IS NULL), 0) + 1); SELECT last_insert_rowid();"
+                        }
+                        else {
+                            $gCmd.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (@pid, @n, @niv, COALESCE((SELECT MAX(sort_order) FROM groups WHERE parent_id = @pid), 0) + 1); SELECT last_insert_rowid();"
+                            $gCmd.Parameters.AddWithValue("@pid", [int]$ParentGroupId) | Out-Null
+                        }
+                        $gCmd.Parameters.AddWithValue("@n", $encG.Cipher) | Out-Null
+                        $gCmd.Parameters.AddWithValue("@niv", $encG.IV) | Out-Null
+                        $currentGroupId = [int]$gCmd.ExecuteScalar()
+                    }
+                    $script:groupNameMap[$currentGroupId] = $cleanName
+                    $script:groupParentMap[$currentGroupId] = $ParentGroupId
+                    $script:xmlImportedGroups++
+                }
+            }
+            foreach ($entryNode in $GroupNode.SelectNodes("Entry")) {
+                $fields = @{}
+                $extraList = New-Object System.Collections.Generic.List[PSCustomObject]
+                $pass = ""; $totp = ""; $user = ""; $notes = ""
+                try {
+                    foreach ($strNode in $entryNode.SelectNodes("String")) {
+                        $k = [string]$strNode.Key
+                        $v = if ($strNode.Value -is [System.Xml.XmlElement]) { [string]$strNode.Value.InnerText } else { [string]$strNode.Value }
+                        $fields[$k] = $v
+                        if ($k -notin @("Title", "UserName", "Password", "URL", "Notes", "otp", "TOTP Seed")) {
+                            $extraList.Add([PSCustomObject]@{ Name = $k; Value = $v })
+                        }
+                    }
+
+                    $title = if ($fields["Title"]) { $fields["Title"].Trim() } elseif ($fields["URL"]) { $fields["URL"].Trim() } else { "Imported Entry" }
+                    $user  = if ($fields["UserName"]) { $fields["UserName"].Trim() } else { "" }
+                    $pass  = if ($fields["Password"]) { $fields["Password"] } else { "" }
+                    $url   = if ($fields["URL"]) { $fields["URL"].Trim() } else { "" }
+                    $notes = if ($fields["Notes"]) { $fields["Notes"].Trim() } else { "" }
+                    $totp  = if ($fields["otp"]) { $fields["otp"].Trim() } elseif ($fields["TOTP Seed"]) { $fields["TOTP Seed"].Trim() } else { "" }
+
+                    if ([string]::IsNullOrEmpty($pass) -and [string]::IsNullOrEmpty($user)) { continue }
+
+                    if ($script:vaultMode -eq "File") {
+                        $efArr = @()
+                        foreach ($ef in $extraList) {
+                            $efArr += [PSCustomObject]@{
+                                name  = (Protect-FieldBox -PlainText $ef.Name -Key $script:aesKey)
+                                value = (Protect-FieldBox -PlainText $ef.Value -Key $script:aesKey)
+                            }
+                            $ef.Value = $null
+                        }
+                        $newEid = [int]$script:vaultStore.nextEntryId
+                        $script:vaultStore.nextEntryId = $newEid + 1
+                        $script:vaultStore.entries.Add([PSCustomObject]@{
+                            id           = $newEid
+                            group_id     = $currentGroupId
+                            title        = (Protect-FieldBox -PlainText $title -Key $script:aesKey)
+                            username     = (Protect-FieldBox -PlainText $user -Key $script:aesKey)
+                            password     = (Protect-FieldBox -PlainText $pass -Key $script:aesKey)
+                            url          = (Protect-FieldBox -PlainText $url -Key $script:aesKey)
+                            totp         = (Protect-FieldBox -PlainText $totp -Key $script:aesKey)
+                            notes        = (Protect-FieldBox -PlainText $notes -Key $script:aesKey)
+                            updated_at   = $nowIso
+                            is_pinned    = 0
+                            deleted_at   = $null
+                            history      = @()
+                            extra_fields = $efArr
+                            attachments  = @()
+                        })
+                    }
+                    else {
+                        $gidVal  = if ($null -eq $currentGroupId) { [DBNull]::Value } else { [int]$currentGroupId }
+                        $encT    = Protect-Secret -PlainText $title -Key $script:aesKey
+                        $encU    = Protect-Secret -PlainText $user  -Key $script:aesKey
+                        $encP    = Protect-Secret -PlainText $pass  -Key $script:aesKey
+                        $encUrl  = Protect-Secret -PlainText $url   -Key $script:aesKey
+                        $encTotp = Protect-Secret -PlainText $totp  -Key $script:aesKey
+                        $encN    = Protect-Secret -PlainText $notes -Key $script:aesKey
+
+                        $ins = $script:conn.CreateCommand()
+                        if ($null -ne $Transaction) { $ins.Transaction = $Transaction }
+                        $ins.CommandText = @"
+INSERT INTO entries (group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv)
+VALUES (@gid, @t, @tiv, @u, @uiv, @p, @piv, @url, @urliv, @totp, @totpiv, @n, @niv);
+SELECT last_insert_rowid();
+"@
+                        $ins.Parameters.AddWithValue("@gid", $gidVal)          | Out-Null
+                        $ins.Parameters.AddWithValue("@t", $encT.Cipher)     | Out-Null
+                        $ins.Parameters.AddWithValue("@tiv", $encT.IV)         | Out-Null
+                        $ins.Parameters.AddWithValue("@u", $encU.Cipher)     | Out-Null
+                        $ins.Parameters.AddWithValue("@uiv", $encU.IV)         | Out-Null
+                        $ins.Parameters.AddWithValue("@p", $encP.Cipher)     | Out-Null
+                        $ins.Parameters.AddWithValue("@piv", $encP.IV)         | Out-Null
+                        $ins.Parameters.AddWithValue("@url", $encUrl.Cipher)   | Out-Null
+                        $ins.Parameters.AddWithValue("@urliv", $encUrl.IV)       | Out-Null
+                        $ins.Parameters.AddWithValue("@totp", $encTotp.Cipher)  | Out-Null
+                        $ins.Parameters.AddWithValue("@totpiv", $encTotp.IV)      | Out-Null
+                        $ins.Parameters.AddWithValue("@n", $encN.Cipher)     | Out-Null
+                        $ins.Parameters.AddWithValue("@niv", $encN.IV)         | Out-Null
+                        $newEid = [int]$ins.ExecuteScalar()
+
+                        foreach ($ef in $extraList) {
+                            $encFn = Protect-Secret -PlainText $ef.Name  -Key $script:aesKey
+                            $encFv = Protect-Secret -PlainText $ef.Value -Key $script:aesKey
+                            $ef.Value = $null
+                            $fIns = $script:conn.CreateCommand()
+                            if ($null -ne $Transaction) { $fIns.Transaction = $Transaction }
+                            $fIns.CommandText = "INSERT INTO entry_fields (entry_id, field_name, name_iv, field_value, val_iv) VALUES (@eid, @fn, @niv, @fv, @viv);"
+                            $fIns.Parameters.AddWithValue("@eid", $newEid)       | Out-Null
+                            $fIns.Parameters.AddWithValue("@fn", $encFn.Cipher)  | Out-Null
+                            $fIns.Parameters.AddWithValue("@niv", $encFn.IV)     | Out-Null
+                            $fIns.Parameters.AddWithValue("@fv", $encFv.Cipher)  | Out-Null
+                            $fIns.Parameters.AddWithValue("@viv", $encFv.IV)     | Out-Null
+                            $fIns.ExecuteNonQuery() | Out-Null
+                        }
+                    }
+                    $script:xmlImportedEntries++
+                }
+                finally {
+                    $fields.Clear()
+                    $extraList.Clear()
+                    $pass = $null; $totp = $null; $user = $null; $notes = $null
+                }
+            }
+
+            foreach ($subGrp in $GroupNode.SelectNodes("Group")) {
+                Import-KeePassXmlGroupNode -GroupNode $subGrp -ParentGroupId $currentGroupId -IsRootContainer $false -Transaction $Transaction
+            }
+        }
+
+        $baseParentId = if ($null -eq $script:selectedGroupId -or [int]$script:selectedGroupId -lt 0) { $null } else { [int]$script:selectedGroupId }
+        if ($script:vaultMode -eq "SQLite") {
+            $tx = $script:conn.BeginTransaction()
+        }
+        Import-KeePassXmlGroupNode -GroupNode $rootGroup -ParentGroupId $baseParentId -IsRootContainer $true -Transaction $tx
+        if ($null -ne $tx) {
+            $tx.Commit()
+            $tx = $null
+        }
+
+        if ($script:vaultMode -eq "File") { Save-EncryptedVaultFile }
+        Update-GroupTree -SelectGroupId $script:selectedGroupId
+        Update-Grid -Filter $txtSearch.Text
+        $statusLabel.Text = "Imported $($script:xmlImportedEntries) entries and $($script:xmlImportedGroups) groups from KeePass XML."
+        [System.Windows.Forms.MessageBox]::Show("Imported $($script:xmlImportedEntries) entries across $($script:xmlImportedGroups) groups from KeePass XML.", "XML Import Complete", "OK", "Information") | Out-Null
+    }
+    catch {
+        if ($null -ne $tx) { try { $tx.Rollback() } catch { } }
+        [System.Windows.Forms.MessageBox]::Show("KeePass XML import failed.`n$($PSItem.Exception.Message)", "XML Import Error", "OK", "Error") | Out-Null
+    }
+    finally {
+        $rootGroup = $null
+        if ($null -ne $xmlDoc) {
+            try { $xmlDoc.RemoveAll() } catch { }
+            $xmlDoc = $null
+        }
+        [System.GC]::Collect()
+    }
+}
+
 $importCsvAction = {
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
     $ofd.Title = "Import Passwords from CSV"
     $ofd.Filter = "CSV Files (*.csv)|*.csv|All Files (*.*)|*.*"
     if ($ofd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
 
+    $csvRows = $null
+    $tx = $null
     try {
-        $csvRows = @(Import-Csv -Path $ofd.FileName -Encoding UTF8)
-    }
-    catch {
-        [System.Windows.Forms.MessageBox]::Show("Failed to read CSV file.`n$($PSItem.Exception.Message)", "CSV Import Error", "OK", "Error") | Out-Null
-        return
-    }
-
-    if ($csvRows.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show("The selected CSV file has no rows.", "Empty CSV", "OK", "Warning") | Out-Null
-        return
-    }
-
-    $cols = @($csvRows[0].PSObject.Properties.Name)
-    function Find-CsvCol {
-        param([string[]]$Candidates)
-        foreach ($cand in $Candidates) {
-            foreach ($c in $cols) {
-                if ($c.Trim().ToLower() -eq $cand) { return $c }
-            }
+        try {
+            $csvRows = @(Import-Csv -Path $ofd.FileName -Encoding UTF8)
         }
-        return $null
-    }
+        catch {
+            [System.Windows.Forms.MessageBox]::Show("Failed to read CSV file.`n$($PSItem.Exception.Message)", "CSV Import Error", "OK", "Error") | Out-Null
+            return
+        }
 
-    $colTitle = Find-CsvCol @("title", "name", "account", "service")
-    $colUser = Find-CsvCol @("username", "login_username", "user", "email", "login")
-    $colPass = Find-CsvCol @("password", "login_password", "pass", "secret")
-    $colUrl = Find-CsvCol @("url", "login_uri", "uri", "website", "web site")
-    $colNotes = Find-CsvCol @("notes", "note", "comments", "comment", "extra")
-    $colTotp = Find-CsvCol @("totp", "login_totp", "otp", "2fa")
-    $colGroup = Find-CsvCol @("group", "folder", "category")
+        if ($csvRows.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show("The selected CSV file has no rows.", "Empty CSV", "OK", "Warning") | Out-Null
+            return
+        }
 
-    if ($null -eq $colPass) {
-        [System.Windows.Forms.MessageBox]::Show("Could not find a 'password' column in the CSV header.`nDetected columns: $($cols -join ', ')", "Unsupported CSV Format", "OK", "Warning") | Out-Null
-        return
-    }
+        $cols = @($csvRows[0].PSObject.Properties.Name)
+        function Find-CsvCol {
+            param([string[]]$Candidates)
+            foreach ($cand in $Candidates) {
+                foreach ($c in $cols) {
+                    if ($c.Trim().ToLower() -eq $cand) { return $c }
+                }
+            }
+            return $null
+        }
 
-    $confirm = [System.Windows.Forms.MessageBox]::Show(
-        "Ready to import $($csvRows.Count) rows from '$(Split-Path $ofd.FileName -Leaf)' into your vault.`n`nProceed?",
-        "Confirm Bulk CSV Import",
-        "YesNo",
-        "Question"
-    )
-    if ($confirm -ne "Yes") { return }
+        $colTitle = Find-CsvCol @("title", "name", "account", "service")
+        $colUser = Find-CsvCol @("username", "login_username", "user", "email", "login")
+        $colPass = Find-CsvCol @("password", "login_password", "pass", "secret")
+        $colUrl = Find-CsvCol @("url", "login_uri", "uri", "website", "web site")
+        $colNotes = Find-CsvCol @("notes", "note", "comments", "comment", "extra")
+        $colTotp = Find-CsvCol @("totp", "login_totp", "otp", "2fa")
+        $colGroup = Find-CsvCol @("group", "folder", "category")
 
-    $groupPathToId = @{}
-    foreach ($gid in $script:groupNameMap.Keys) {
-        $fullPath = (Get-GroupFullPath -GroupId $gid).ToLower()
-        $groupPathToId[$fullPath] = [int]$gid
-    }
+        if ($null -eq $colPass) {
+            [System.Windows.Forms.MessageBox]::Show("Could not find a 'password' column in the CSV header.`nDetected columns: $($cols -join ', ')", "Unsupported CSV Format", "OK", "Warning") | Out-Null
+            return
+        }
 
-    if ($script:vaultMode -eq "File") {
+        $confirm = [System.Windows.Forms.MessageBox]::Show(
+            "Ready to import $($csvRows.Count) rows from '$(Split-Path $ofd.FileName -Leaf)' into your vault.`n`nProceed?",
+            "Confirm Bulk CSV Import",
+            "YesNo",
+            "Question"
+        )
+        if ($confirm -ne "Yes") { return }
+
+        $groupPathToId = @{}
+        foreach ($gid in $script:groupNameMap.Keys) {
+            $fullPath = (Get-GroupFullPath -GroupId $gid).ToLower()
+            $groupPathToId[$fullPath] = [int]$gid
+        }
+
+        if ($script:vaultMode -eq "SQLite") {
+            $tx = $script:conn.BeginTransaction()
+        }
+
         $importedCount = 0
         $nowIso = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss")
-        foreach ($row in $csvRows) {
-            $rawPass = if ($colPass) { [string]$row.$colPass } else { "" }
-            if ([string]::IsNullOrWhiteSpace($rawPass)) { continue }
 
-            $rawTitle = if ($colTitle -and -not [string]::IsNullOrWhiteSpace([string]$row.$colTitle)) {
-                ([string]$row.$colTitle).Trim()
-            }
-            elseif ($colUrl -and -not [string]::IsNullOrWhiteSpace([string]$row.$colUrl)) {
-                ([string]$row.$colUrl).Trim()
-            }
-            else {
-                "Imported Entry $($importedCount + 1)"
-            }
+        for ($rIdx = 0; $rIdx -lt $csvRows.Count; $rIdx++) {
+            $row = $csvRows[$rIdx]
+            $rawPass = ""; $rawUser = ""; $rawTotp = ""; $rawNotes = ""
+            try {
+                $rawPass = if ($colPass) { [string]$row.$colPass } else { "" }
+                if ([string]::IsNullOrWhiteSpace($rawPass)) { continue }
 
-            $rawUser = if ($colUser) { ([string]$row.$colUser).Trim() }  else { "" }
-            $rawUrl = if ($colUrl) { ([string]$row.$colUrl).Trim() }   else { "" }
-            $rawNotes = if ($colNotes) { ([string]$row.$colNotes).Trim() } else { "" }
-            $rawTotp = if ($colTotp) { ([string]$row.$colTotp).Trim() }  else { "" }
-            $rawGroup = if ($colGroup) { ([string]$row.$colGroup).Trim() } else { "" }
-
-            $targetGid = if ($null -eq $script:selectedGroupId -or [int]$script:selectedGroupId -lt 0) { $null } else { [int]$script:selectedGroupId }
-
-            if (-not [string]::IsNullOrWhiteSpace($rawGroup)) {
-                $rawParts = @($rawGroup -split '[/\\]')
-                $currParent = $null
-                $runningPath = ""
-                foreach ($rawPart in $rawParts) {
-                    $cleanPart = ($rawPart -replace '[^a-zA-Z0-9 _\-&\(\)]', ' ' -replace '\s+', ' ').Trim()
-                    if ([string]::IsNullOrWhiteSpace($cleanPart)) { continue }
-                    if ($cleanPart.Length -gt 60) { $cleanPart = $cleanPart.Substring(0, 60).Trim() }
-
-                    $runningPath = if ($runningPath -eq "") { $cleanPart.ToLower() } else { "$runningPath / $($cleanPart.ToLower())" }
-                    if ($groupPathToId.ContainsKey($runningPath)) {
-                        $currParent = $groupPathToId[$runningPath]
-                    }
-                    else {
-                        $newGid = [int]$script:vaultStore.nextGroupId
-                        $script:vaultStore.nextGroupId = $newGid + 1
-                        $maxSo = 0
-                        foreach ($g in $script:vaultStore.groups) {
-                            $sameP = (($null -eq $currParent -and $null -eq $g.parent_id) -or ($null -ne $currParent -and $null -ne $g.parent_id -and [int]$currParent -eq [int]$g.parent_id))
-                            if ($sameP -and [int]$g.sort_order -gt $maxSo) { $maxSo = [int]$g.sort_order }
-                        }
-                        $script:vaultStore.groups.Add([PSCustomObject]@{
-                                id         = $newGid
-                                parent_id  = $currParent
-                                name       = (Protect-FieldBox -PlainText $cleanPart -Key $script:aesKey)
-                                sort_order = ($maxSo + 1)
-                            })
-                        $groupPathToId[$runningPath] = $newGid
-                        $currParent = $newGid
-                    }
+                $rawTitle = if ($colTitle -and -not [string]::IsNullOrWhiteSpace([string]$row.$colTitle)) {
+                    ([string]$row.$colTitle).Trim()
                 }
-                if ($null -ne $currParent) { $targetGid = [int]$currParent }
-            }
+                elseif ($colUrl -and -not [string]::IsNullOrWhiteSpace([string]$row.$colUrl)) {
+                    ([string]$row.$colUrl).Trim()
+                }
+                else {
+                    "Imported Entry $($importedCount + 1)"
+                }
 
-            $newEid = [int]$script:vaultStore.nextEntryId
-            $script:vaultStore.nextEntryId = $newEid + 1
-            $script:vaultStore.entries.Add([PSCustomObject]@{
-                    id           = $newEid
-                    group_id     = $targetGid
-                    title        = (Protect-FieldBox -PlainText $rawTitle -Key $script:aesKey)
-                    username     = (Protect-FieldBox -PlainText $rawUser -Key $script:aesKey)
-                    password     = (Protect-FieldBox -PlainText $rawPass -Key $script:aesKey)
-                    url          = (Protect-FieldBox -PlainText $rawUrl -Key $script:aesKey)
-                    totp         = (Protect-FieldBox -PlainText $rawTotp -Key $script:aesKey)
-                    notes        = (Protect-FieldBox -PlainText $rawNotes -Key $script:aesKey)
-                    updated_at   = $nowIso
-                    is_pinned    = 0
-                    deleted_at   = $null
-                    history      = @()
-                    extra_fields = @()
-                    attachments  = @()
-                })
-            $importedCount++
-        }
+                $rawUser = if ($colUser) { ([string]$row.$colUser).Trim() }  else { "" }
+                $rawUrl = if ($colUrl) { ([string]$row.$colUrl).Trim() }   else { "" }
+                $rawNotes = if ($colNotes) { ([string]$row.$colNotes).Trim() } else { "" }
+                $rawTotp = if ($colTotp) { ([string]$row.$colTotp).Trim() }  else { "" }
+                $rawGroup = if ($colGroup) { ([string]$row.$colGroup).Trim() } else { "" }
 
-        Save-EncryptedVaultFile
-        Update-GroupTree -SelectGroupId $script:selectedGroupId
-        Update-Grid -Filter $txtSearch.Text
-        $statusLabel.Text = "Imported $importedCount entries from CSV."
-        [System.Windows.Forms.MessageBox]::Show("Successfully imported $importedCount entries into your encrypted vault.", "Import Complete", "OK", "Information") | Out-Null
-        return
-    }
+                $targetGid = if ($null -eq $script:selectedGroupId -or [int]$script:selectedGroupId -lt 0) {
+                    if ($script:vaultMode -eq "File") { $null } else { [DBNull]::Value }
+                }
+                else {
+                    [int]$script:selectedGroupId
+                }
+                if (-not [string]::IsNullOrWhiteSpace($rawGroup)) {
+                    $rawParts = @($rawGroup -split '[/\\]')
+                    $currParent = $null
+                    $runningPath = ""
+                    foreach ($rawPart in $rawParts) {
+                        $cleanPart = ($rawPart -replace '[^a-zA-Z0-9 _\-&\(\)]', ' ' -replace '\s+', ' ').Trim()
+                        if ([string]::IsNullOrWhiteSpace($cleanPart)) { continue }
+                        if ($cleanPart.Length -gt 60) { $cleanPart = $cleanPart.Substring(0, 60).Trim() }
 
-    $tx = $script:conn.BeginTransaction()
-    $importedCount = 0
-    try {
-        foreach ($row in $csvRows) {
-            $rawPass = if ($colPass) { [string]$row.$colPass } else { "" }
-            if ([string]::IsNullOrWhiteSpace($rawPass)) { continue }
-
-            $rawTitle = if ($colTitle -and -not [string]::IsNullOrWhiteSpace([string]$row.$colTitle)) {
-                ([string]$row.$colTitle).Trim()
-            }
-            elseif ($colUrl -and -not [string]::IsNullOrWhiteSpace([string]$row.$colUrl)) {
-                ([string]$row.$colUrl).Trim()
-            }
-            else {
-                "Imported Entry $($importedCount + 1)"
-            }
-
-            $rawUser = if ($colUser) { ([string]$row.$colUser).Trim() }  else { "" }
-            $rawUrl = if ($colUrl) { ([string]$row.$colUrl).Trim() }   else { "" }
-            $rawNotes = if ($colNotes) { ([string]$row.$colNotes).Trim() } else { "" }
-            $rawTotp = if ($colTotp) { ([string]$row.$colTotp).Trim() }  else { "" }
-            $rawGroup = if ($colGroup) { ([string]$row.$colGroup).Trim() } else { "" }
-
-            $targetGid = if ($null -eq $script:selectedGroupId -or [int]$script:selectedGroupId -lt 0) { [DBNull]::Value } else { [int]$script:selectedGroupId }
-
-            if (-not [string]::IsNullOrWhiteSpace($rawGroup)) {
-                $rawParts = @($rawGroup -split '[/\\]')
-                $currParent = $null
-                $runningPath = ""
-                foreach ($rawPart in $rawParts) {
-                    $cleanPart = ($rawPart -replace '[^a-zA-Z0-9 _\-&\(\)]', ' ' -replace '\s+', ' ').Trim()
-                    if ([string]::IsNullOrWhiteSpace($cleanPart)) { continue }
-                    if ($cleanPart.Length -gt 60) { $cleanPart = $cleanPart.Substring(0, 60).Trim() }
-
-                    $runningPath = if ($runningPath -eq "") { $cleanPart.ToLower() } else { "$runningPath / $($cleanPart.ToLower())" }
-                    if ($groupPathToId.ContainsKey($runningPath)) {
-                        $currParent = $groupPathToId[$runningPath]
-                    }
-                    else {
-                        $encG = Protect-Secret -PlainText $cleanPart -Key $script:aesKey
-                        $gIns = $script:conn.CreateCommand()
-                        $gIns.Transaction = $tx
-                        if ($null -eq $currParent) {
-                            $gIns.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (NULL, @n, @niv, COALESCE((SELECT MAX(sort_order) FROM groups WHERE parent_id IS NULL), 0) + 1); SELECT last_insert_rowid();"
+                        $runningPath = if ($runningPath -eq "") { $cleanPart.ToLower() } else { "$runningPath / $($cleanPart.ToLower())" }
+                        if ($groupPathToId.ContainsKey($runningPath)) {
+                            $currParent = $groupPathToId[$runningPath]
+                        }
+                        elseif ($script:vaultMode -eq "File") {
+                            $newGid = [int]$script:vaultStore.nextGroupId
+                            $script:vaultStore.nextGroupId = $newGid + 1
+                            $maxSo = 0
+                            foreach ($g in $script:vaultStore.groups) {
+                                $sameP = (($null -eq $currParent -and $null -eq $g.parent_id) -or ($null -ne $currParent -and $null -ne $g.parent_id -and [int]$currParent -eq [int]$g.parent_id))
+                                if ($sameP -and [int]$g.sort_order -gt $maxSo) { $maxSo = [int]$g.sort_order }
+                            }
+                            $script:vaultStore.groups.Add([PSCustomObject]@{
+                                    id         = $newGid
+                                    parent_id  = $currParent
+                                    name       = (Protect-FieldBox -PlainText $cleanPart -Key $script:aesKey)
+                                    sort_order = ($maxSo + 1)
+                                })
+                            $groupPathToId[$runningPath] = $newGid
+                            $currParent = $newGid
                         }
                         else {
-                            $gIns.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (@pid, @n, @niv, COALESCE((SELECT MAX(sort_order) FROM groups WHERE parent_id = @pid), 0) + 1); SELECT last_insert_rowid();"
-                            $gIns.Parameters.AddWithValue("@pid", [int]$currParent) | Out-Null
+                            $encG = Protect-Secret -PlainText $cleanPart -Key $script:aesKey
+                            $gIns = $script:conn.CreateCommand()
+                            $gIns.Transaction = $tx
+                            if ($null -eq $currParent) {
+                                $gIns.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (NULL, @n, @niv, COALESCE((SELECT MAX(sort_order) FROM groups WHERE parent_id IS NULL), 0) + 1); SELECT last_insert_rowid();"
+                            }
+                            else {
+                                $gIns.CommandText = "INSERT INTO groups (parent_id, name, name_iv, sort_order) VALUES (@pid, @n, @niv, COALESCE((SELECT MAX(sort_order) FROM groups WHERE parent_id = @pid), 0) + 1); SELECT last_insert_rowid();"
+                                $gIns.Parameters.AddWithValue("@pid", [int]$currParent) | Out-Null
+                            }
+                            $gIns.Parameters.AddWithValue("@n", $encG.Cipher) | Out-Null
+                            $gIns.Parameters.AddWithValue("@niv", $encG.IV) | Out-Null
+                            $newGid = [int]$gIns.ExecuteScalar()
+                            $groupPathToId[$runningPath] = $newGid
+                            $currParent = $newGid
                         }
-                        $gIns.Parameters.AddWithValue("@n", $encG.Cipher) | Out-Null
-                        $gIns.Parameters.AddWithValue("@niv", $encG.IV) | Out-Null
-                        $newGid = [int]$gIns.ExecuteScalar()
-                        $groupPathToId[$runningPath] = $newGid
-                        $currParent = $newGid
                     }
+                    if ($null -ne $currParent) { $targetGid = [int]$currParent }
                 }
-                if ($null -ne $currParent) { $targetGid = [int]$currParent }
-            }
-            $encT = Protect-Secret -PlainText $rawTitle -Key $script:aesKey
-            $encU = Protect-Secret -PlainText $rawUser  -Key $script:aesKey
-            $encP = Protect-Secret -PlainText $rawPass  -Key $script:aesKey
-            $encUrl = Protect-Secret -PlainText $rawUrl   -Key $script:aesKey
-            $encTotp = Protect-Secret -PlainText $rawTotp  -Key $script:aesKey
-            $encN = Protect-Secret -PlainText $rawNotes -Key $script:aesKey
-            $insCmd = $script:conn.CreateCommand()
-            $insCmd.Transaction = $tx
-            $insCmd.CommandText = @"
+
+                if ($script:vaultMode -eq "File") {
+                    $newEid = [int]$script:vaultStore.nextEntryId
+                    $script:vaultStore.nextEntryId = $newEid + 1
+                    $script:vaultStore.entries.Add([PSCustomObject]@{
+                            id           = $newEid
+                            group_id     = $targetGid
+                            title        = (Protect-FieldBox -PlainText $rawTitle -Key $script:aesKey)
+                            username     = (Protect-FieldBox -PlainText $rawUser -Key $script:aesKey)
+                            password     = (Protect-FieldBox -PlainText $rawPass -Key $script:aesKey)
+                            url          = (Protect-FieldBox -PlainText $rawUrl -Key $script:aesKey)
+                            totp         = (Protect-FieldBox -PlainText $rawTotp -Key $script:aesKey)
+                            notes        = (Protect-FieldBox -PlainText $rawNotes -Key $script:aesKey)
+                            updated_at   = $nowIso
+                            is_pinned    = 0
+                            deleted_at   = $null
+                            history      = @()
+                            extra_fields = @()
+                            attachments  = @()
+                        })
+                }
+                else {
+                    $encT = Protect-Secret -PlainText $rawTitle -Key $script:aesKey
+                    $encU = Protect-Secret -PlainText $rawUser  -Key $script:aesKey
+                    $encP = Protect-Secret -PlainText $rawPass  -Key $script:aesKey
+                    $encUrl = Protect-Secret -PlainText $rawUrl   -Key $script:aesKey
+                    $encTotp = Protect-Secret -PlainText $rawTotp  -Key $script:aesKey
+                    $encN = Protect-Secret -PlainText $rawNotes -Key $script:aesKey
+                    $insCmd = $script:conn.CreateCommand()
+                    $insCmd.Transaction = $tx
+                    $insCmd.CommandText = @"
 INSERT INTO entries (group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv)
 VALUES (@gid, @t, @tiv, @u, @uiv, @p, @piv, @url, @urliv, @totp, @totpiv, @n, @niv);
 "@
-            $insCmd.Parameters.AddWithValue("@gid", $targetGid)       | Out-Null
-            $insCmd.Parameters.AddWithValue("@t", $encT.Cipher)     | Out-Null
-            $insCmd.Parameters.AddWithValue("@tiv", $encT.IV)         | Out-Null
-            $insCmd.Parameters.AddWithValue("@u", $encU.Cipher)     | Out-Null
-            $insCmd.Parameters.AddWithValue("@uiv", $encU.IV)         | Out-Null
-            $insCmd.Parameters.AddWithValue("@p", $encP.Cipher)     | Out-Null
-            $insCmd.Parameters.AddWithValue("@piv", $encP.IV)         | Out-Null
-            $insCmd.Parameters.AddWithValue("@url", $encUrl.Cipher)   | Out-Null
-            $insCmd.Parameters.AddWithValue("@urliv", $encUrl.IV)       | Out-Null
-            $insCmd.Parameters.AddWithValue("@totp", $encTotp.Cipher)  | Out-Null
-            $insCmd.Parameters.AddWithValue("@totpiv", $encTotp.IV)      | Out-Null
-            $insCmd.Parameters.AddWithValue("@n", $encN.Cipher)     | Out-Null
-            $insCmd.Parameters.AddWithValue("@niv", $encN.IV)         | Out-Null
-            $insCmd.ExecuteNonQuery() | Out-Null
-            $importedCount++
+                    $insCmd.Parameters.AddWithValue("@gid", $targetGid)       | Out-Null
+                    $insCmd.Parameters.AddWithValue("@t", $encT.Cipher)     | Out-Null
+                    $insCmd.Parameters.AddWithValue("@tiv", $encT.IV)         | Out-Null
+                    $insCmd.Parameters.AddWithValue("@u", $encU.Cipher)     | Out-Null
+                    $insCmd.Parameters.AddWithValue("@uiv", $encU.IV)         | Out-Null
+                    $insCmd.Parameters.AddWithValue("@p", $encP.Cipher)     | Out-Null
+                    $insCmd.Parameters.AddWithValue("@piv", $encP.IV)         | Out-Null
+                    $insCmd.Parameters.AddWithValue("@url", $encUrl.Cipher)   | Out-Null
+                    $insCmd.Parameters.AddWithValue("@urliv", $encUrl.IV)       | Out-Null
+                    $insCmd.Parameters.AddWithValue("@totp", $encTotp.Cipher)  | Out-Null
+                    $insCmd.Parameters.AddWithValue("@totpiv", $encTotp.IV)      | Out-Null
+                    $insCmd.Parameters.AddWithValue("@n", $encN.Cipher)     | Out-Null
+                    $insCmd.Parameters.AddWithValue("@niv", $encN.IV)         | Out-Null
+                    $insCmd.ExecuteNonQuery() | Out-Null
+                }
+                $importedCount++
+            }
+            finally {
+                if ($colPass) { $row.$colPass = $null }
+                if ($colTotp) { $row.$colTotp = $null }
+                if ($colUser) { $row.$colUser = $null }
+                if ($colNotes) { $row.$colNotes = $null }
+                $csvRows[$rIdx] = $null
+                $rawPass = $null; $rawUser = $null; $rawTotp = $null; $rawNotes = $null
+            }
         }
-        $tx.Commit()
+
+        if ($null -ne $tx) {
+            $tx.Commit()
+            $tx = $null
+        }
+        if ($script:vaultMode -eq "File") { Save-EncryptedVaultFile }
         Update-GroupTree -SelectGroupId $script:selectedGroupId
         Update-Grid -Filter $txtSearch.Text
         $statusLabel.Text = "Imported $importedCount entries from CSV."
         [System.Windows.Forms.MessageBox]::Show("Successfully imported $importedCount entries into your encrypted vault.", "Import Complete", "OK", "Information") | Out-Null
     }
     catch {
-        $tx.Rollback()
+        if ($null -ne $tx) { try { $tx.Rollback() } catch { } }
         [System.Windows.Forms.MessageBox]::Show("CSV import failed. Changes rolled back.`n$($PSItem.Exception.Message)", "Import Error", "OK", "Error") | Out-Null
     }
+    finally {
+        $csvRows = $null
+        [System.GC]::Collect()
+    }
 }
+
 $exportCsvAction = {
     $warn = [System.Windows.Forms.MessageBox]::Show(
-        "Warning: Exporting to CSV saves all passwords in PLAIN TEXT.nDelete the CSV file securely after migrating.n`nContinue?",
+        "Warning: Exporting to CSV saves all passwords in PLAIN TEXT.`nDelete the CSV file securely after migrating.`n`nContinue?",
         "Plain-Text CSV Export Warning",
         "YesNo",
         "Warning"
@@ -7539,49 +10276,64 @@ $exportCsvAction = {
     if ($warn -ne "Yes") { return }
     $sfd = New-Object System.Windows.Forms.SaveFileDialog
     $sfd.Title = "Export Vault to CSV"
-    $sfd.Filter = "CSV Files (.csv)|.csv"
+    $sfd.Filter = "CSV Files (*.csv)|*.csv"
     $sfd.FileName = "vault_export_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
     if ($sfd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
-    $exportRows = @()
-    if ($script:vaultMode -eq "File") {
-        foreach ($ent in $script:vaultStore.entries) {
-            if (-not [string]::IsNullOrWhiteSpace([string]$ent.deleted_at)) { continue }
-            $gid = if ($null -eq $ent.group_id) { $null } else { [int]$ent.group_id }
-            $grpName = if ($null -eq $gid) { "" } else { Get-GroupFullPath -GroupId $gid }
-            $exportRows += [PSCustomObject]@{
-                group    = $grpName
-                title    = Unprotect-FieldBox -Box $ent.title -Key $script:aesKey
-                username = Unprotect-FieldBox -Box $ent.username -Key $script:aesKey
-                password = Unprotect-FieldBox -Box $ent.password -Key $script:aesKey
-                url      = Unprotect-FieldBox -Box $ent.url -Key $script:aesKey
-                totp     = Unprotect-FieldBox -Box $ent.totp -Key $script:aesKey
-                notes    = Unprotect-FieldBox -Box $ent.notes -Key $script:aesKey
+
+    $exportRows = New-Object System.Collections.Generic.List[PSCustomObject]
+    $r = $null
+    try {
+        if ($script:vaultMode -eq "File") {
+            foreach ($ent in $script:vaultStore.entries) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$ent.deleted_at)) { continue }
+                $gid = if ($null -eq $ent.group_id) { $null } else { [int]$ent.group_id }
+                $grpName = if ($null -eq $gid) { "" } else { Get-GroupFullPath -GroupId $gid }
+                $exportRows.Add([PSCustomObject]@{
+                    group    = $grpName
+                    title    = Unprotect-FieldBox -Box $ent.title -Key $script:aesKey
+                    username = Unprotect-FieldBox -Box $ent.username -Key $script:aesKey
+                    password = Unprotect-FieldBox -Box $ent.password -Key $script:aesKey
+                    url      = Unprotect-FieldBox -Box $ent.url -Key $script:aesKey
+                    totp     = Unprotect-FieldBox -Box $ent.totp -Key $script:aesKey
+                    notes    = Unprotect-FieldBox -Box $ent.notes -Key $script:aesKey
+                })
             }
         }
-    }
-    else {
-        $cmd = $script:conn.CreateCommand()
-        $cmd.CommandText = "SELECT group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv FROM entries WHERE deleted_at IS NULL OR deleted_at = '';"
-        $r = $cmd.ExecuteReader()
-        while ($r.Read()) {
-            $gid = if ($r["group_id"] -is [DBNull]) { $null } else { [int]$r["group_id"] }
-            $grpName = if ($null -eq $gid) { "" } else { Get-GroupFullPath -GroupId $gid }
-            $exportRows += [PSCustomObject]@{
-                group    = $grpName
-                title    = Unprotect-Secret -Cipher ([byte[]]$r["title"]) -IV ([byte[]]$r["title_iv"]) -Key $script:aesKey
-                username = Unprotect-Secret -Cipher ([byte[]]$r["username"]) -IV ([byte[]]$r["user_iv"]) -Key $script:aesKey
-                password = Unprotect-Secret -Cipher ([byte[]]$r["encrypted_password"]) -IV ([byte[]]$r["iv"]) -Key $script:aesKey
-                url      = if ($r["url"] -is [DBNull] -or $r["url_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$r["url"]) -IV ([byte[]]$r["url_iv"]) -Key $script:aesKey }
-                totp     = if ($r["totp_secret"] -is [DBNull] -or $r["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$r["totp_secret"]) -IV ([byte[]]$r["totp_iv"]) -Key $script:aesKey }
-                notes    = Unprotect-Secret -Cipher ([byte[]]$r["notes"]) -IV ([byte[]]$r["notes_iv"]) -Key $script:aesKey
+        else {
+            $cmd = $script:conn.CreateCommand()
+            $cmd.CommandText = "SELECT group_id, title, title_iv, username, user_iv, encrypted_password, iv, url, url_iv, totp_secret, totp_iv, notes, notes_iv FROM entries WHERE deleted_at IS NULL OR deleted_at = '';"
+            $r = $cmd.ExecuteReader()
+            while ($r.Read()) {
+                $gid = if ($r["group_id"] -is [DBNull]) { $null } else { [int]$r["group_id"] }
+                $grpName = if ($null -eq $gid) { "" } else { Get-GroupFullPath -GroupId $gid }
+                $exportRows.Add([PSCustomObject]@{
+                    group    = $grpName
+                    title    = Unprotect-Secret -Cipher ([byte[]]$r["title"]) -IV ([byte[]]$r["title_iv"]) -Key $script:aesKey
+                    username = Unprotect-Secret -Cipher ([byte[]]$r["username"]) -IV ([byte[]]$r["user_iv"]) -Key $script:aesKey
+                    password = Unprotect-Secret -Cipher ([byte[]]$r["encrypted_password"]) -IV ([byte[]]$r["iv"]) -Key $script:aesKey
+                    url      = if ($r["url"] -is [DBNull] -or $r["url_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$r["url"]) -IV ([byte[]]$r["url_iv"]) -Key $script:aesKey }
+                    totp     = if ($r["totp_secret"] -is [DBNull] -or $r["totp_iv"] -is [DBNull]) { "" } else { Unprotect-Secret -Cipher ([byte[]]$r["totp_secret"]) -IV ([byte[]]$r["totp_iv"]) -Key $script:aesKey }
+                    notes    = Unprotect-Secret -Cipher ([byte[]]$r["notes"]) -IV ([byte[]]$r["notes_iv"]) -Key $script:aesKey
+                })
             }
+            $r.Close()
+            $r = $null
         }
-        $r.Close()
+        $exportRows | Export-Csv -Path $sfd.FileName -NoTypeInformation -Encoding UTF8
+        $statusLabel.Text = "Exported $($exportRows.Count) entries to CSV."
     }
-    $exportRows | Export-Csv -Path $sfd.FileName -NoTypeInformation -Encoding UTF8
-    $statusLabel.Text = "Exported $($exportRows.Count) entries to CSV."
+    finally {
+        if ($null -ne $r) { try { $r.Close() } catch { } }
+        foreach ($row in $exportRows) {
+            $row.password = $null; $row.totp = $null; $row.username = $null; $row.notes = $null
+        }
+        $exportRows.Clear()
+        [System.GC]::Collect()
+    }
 }
+
 $miFileImportCsv.Add_Click($importCsvAction)
+$miFileImportXml.Add_Click($importKeePassXmlAction)
 $miFileExportCsv.Add_Click($exportCsvAction)
 $miFileSwitch.Add_Click($switchVaultAction)
 $miFileNewVault.Add_Click($newVaultAction)
@@ -7715,15 +10467,50 @@ $grid.Add_KeyDown({
             $e.Handled = $true
             Show-PasswordGeneratorDialog
         }
+        elseif ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::A) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            if ($grid.Rows.Count -gt 0) {
+                $grid.SelectAll()
+                $statusLabel.Text = "Selected all $($grid.Rows.Count) entries."
+            }
+        }
         elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Delete) {
             $e.SuppressKeyPress = $true
             $e.Handled = $true
-            & $deleteEntryAction
+            if ($grid.SelectedRows.Count -gt 1) {
+                & $bulkDeleteAction
+            }
+            else {
+                & $deleteEntryAction
+            }
+        }
+		elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape -and -not [string]::IsNullOrEmpty($txtSearch.Text)) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            $txtSearch.Clear()
+            $statusLabel.Text = "Search filter cleared."
         }
     })
 $mainForm.Add_KeyDown({
         param($sender, $e)
         $script:lastActivity = [DateTime]::UtcNow
+		if ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::F) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            $txtSearch.Focus()
+            $txtSearch.SelectAll()
+            $statusLabel.Text = "Search filter focused (press Esc to clear)."
+            return
+        }
+		if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape -and -not $txtSearch.Focused -and -not [string]::IsNullOrEmpty($txtSearch.Text)) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            $txtSearch.Clear()
+            if ($grid.Rows.Count -gt 0) { $grid.Focus() }
+            $statusLabel.Text = "Search filter cleared."
+            return
+        }
         if (-not $grid.Focused) {
             if ($e.Control -and $e.Shift -and $e.KeyCode -eq [System.Windows.Forms.Keys]::U) {
                 $e.SuppressKeyPress = $true
@@ -7812,7 +10599,11 @@ $mainForm.Add_KeyDown({
             }
         }
     })
-$txtSearch.Add_TextChanged({ $script:lastActivity = [DateTime]::UtcNow; Update-Grid -Filter $txtSearch.Text })
+$txtSearch.Add_TextChanged({
+        $script:lastActivity = [DateTime]::UtcNow
+        $btnClearSearch.Visible = (-not [string]::IsNullOrEmpty($txtSearch.Text))
+        Update-Grid -Filter $txtSearch.Text
+    })
 $grid.Add_DoubleClick({
         $script:lastActivity = [DateTime]::UtcNow
         if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
@@ -7824,6 +10615,27 @@ $grid.Add_DoubleClick({
             default { & $copyPasswordAction }
         }
     })
+$txtSearch.Add_KeyDown({
+        param($sender, $e)
+        $script:lastActivity = [DateTime]::UtcNow
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            if (-not [string]::IsNullOrEmpty($txtSearch.Text)) {
+                $txtSearch.Clear()
+                $statusLabel.Text = "Search filter cleared."
+            }
+            if ($grid.Rows.Count -gt 0) {
+                $grid.Focus()
+            }
+        }
+        elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Down -and $grid.Rows.Count -gt 0) {
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+            $grid.Focus()
+        }
+    })
+
 $script:forceExit = $false
 $script:isTrayLocked = $false
 $script:trayBmp = New-Object System.Drawing.Bitmap(16, 16)
@@ -7837,10 +10649,12 @@ $trayG.DrawRectangle($trayPen, 4, 7, 8, 5)
 $trayG.Dispose()
 $trayBrush.Dispose()
 $trayPen.Dispose()
-$trayIconGraphic = [System.Drawing.Icon]::FromHandle($script:trayBmp.GetHicon())
+$script:trayHicon = $script:trayBmp.GetHicon()
+$trayIconGraphic = [System.Drawing.Icon]::FromHandle($script:trayHicon)
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $trayMenu.Font = $uiFont
 $miTrayShow = $trayMenu.Items.Add("Unlock & Open MiniPass Vault")
+$miTrayConsole = $trayMenu.Items.Add("Show Console Window")
 $trayMenu.Items.Add("-") | Out-Null
 $miTrayExit = $trayMenu.Items.Add("Exit")
 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
@@ -7867,15 +10681,26 @@ $minimizeToTrayAndLockAction = {
     $treeGroups.Nodes.Clear()
     & $updateInspector
     $statusLabel.Text = "Vault locked in system tray."
-    $mainForm.ShowInTaskbar = $false
-    $mainForm.Hide()
+    $notifyIcon.Visible = $true
     $notifyIcon.Text = "MiniPass Vault (Locked)"
     $notifyIcon.ShowBalloonTip(1500, "MiniPass Vault", "Locked and minimized to system tray.", [System.Windows.Forms.ToolTipIcon]::Info)
+    $mainForm.BeginInvoke([Action] {
+            $mainForm.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+            $mainForm.ShowInTaskbar = $false
+            $mainForm.Hide()
+        })
+	$script:lastCopiedSecret = $null
 }
+
+$miTrayConsole.Add_Click($toggleConsoleAction)
+$trayMenu.Add_Opening({
+        $miTrayConsole.Text = (& $getConsoleMenuLabel)
+    })
 $restoreFromTrayAction = {
-    $mainForm.Show()
-    $mainForm.WindowState = [System.Windows.Forms.FormWindowState]::Normal
     $mainForm.ShowInTaskbar = $true
+    if (-not $mainForm.Visible) { $mainForm.Show() }
+    $mainForm.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+    $mainForm.BringToFront()
     $mainForm.Activate()
     if ($script:isTrayLocked -or $null -eq $script:aesKey) {
         $script:isLocking = $true
@@ -7920,6 +10745,10 @@ $notifyIcon.Add_DoubleClick($restoreFromTrayAction)
 $miTrayExit.Add_Click($exitAppAction)
 $mainForm.Add_Resize({
         if ($mainForm.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
+            if ($script:skipTrayOnNextMinimize) {
+                $script:skipTrayOnNextMinimize = $false
+                return
+            }
             if ($MinimizeToTray) {
                 & $minimizeToTrayAndLockAction
             }
@@ -7975,6 +10804,15 @@ $mainForm.Add_FormClosing({
             $script:conn = $null
         }
         if ($script:sqliteLoaded) { [System.Data.SQLite.SQLiteConnection]::ClearAllPools() }
+        $script:lastCopiedSecret = $null
+        if ($null -ne $trayIconGraphic) {
+            $trayIconGraphic.Dispose()
+            $trayIconGraphic = $null
+        }
+        if ($script:trayHicon -ne [IntPtr]::Zero) {
+            try { [void][Console.Window]::DestroyIcon($script:trayHicon) } catch { }
+            $script:trayHicon = [IntPtr]::Zero
+        }
     })
 $mainForm.Add_Shown({
         Update-GroupTree -SelectGroupId $null
@@ -7983,7 +10821,7 @@ $mainForm.Add_Shown({
         & $updateInspector
         $treeGroups.Focus()
         $script:lastActivity = [DateTime]::UtcNow
-        if ($IdleLockMinutes -gt 0) { $idleTimer.Start() }
+        $idleTimer.Start()
     })
 $mainForm.Add_FormClosed({
         foreach ($m in @($menuStrip, $addDropMenu, $copyDropMenu, $treeMenu, $gridMenu, $trayMenu)) {
