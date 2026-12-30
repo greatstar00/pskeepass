@@ -45,10 +45,14 @@ public static IntPtr GetHostWindow() {
 }
 
 if (-not ('MiniPass.WinHelloInterop' -as [type])) {
-    Add-Type -ReferencedAssemblies System.Runtime.WindowsRuntime -TypeDefinition @'
+    $winRtAsm = [System.Runtime.WindowsRuntime.WindowsRuntimeSystemExtensions].Assembly.Location
+    $uiAsm = [Windows.Security.Credentials.UI.UserConsentVerifier].Assembly.Location
+
+    Add-Type -ReferencedAssemblies @($winRtAsm, $uiAsm) -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-using System.Threading.Tasks;
+using Windows.Foundation;
+using Windows.Security.Credentials.UI;
 
 namespace MiniPass {
     [ComImport]
@@ -71,14 +75,14 @@ namespace MiniPass {
             [MarshalAs(UnmanagedType.Interface)] out object factory
         );
 
-        public static object RequestForWindow(IntPtr hwnd, string message) {
+        public static IAsyncOperation<UserConsentVerificationResult> RequestForWindow(IntPtr hwnd, string message) {
             Guid interopGuid = new Guid("39E050C3-4E74-441A-8DC0-B81104DF949C");
             object factory = null;
             try {
                 RoGetActivationFactory("Windows.Security.Credentials.UI.UserConsentVerifier", ref interopGuid, out factory);
                 var interop = (IUserConsentVerifierInterop)factory;
-                Guid asyncOpGuid = new Guid("A440423B-544C-5281-8C12-4A429A0B6B5C");
-                return interop.RequestVerificationForWindowAsync(hwnd, message, ref asyncOpGuid);
+                Guid asyncOpGuid = typeof(IAsyncOperation<UserConsentVerificationResult>).GUID;
+                return (IAsyncOperation<UserConsentVerificationResult>)interop.RequestVerificationForWindowAsync(hwnd, message, ref asyncOpGuid);
             }
             finally {
                 if (factory != null && Marshal.IsComObject(factory)) {
@@ -132,25 +136,19 @@ function Request-WindowsHelloVerification {
     if ($script:whfbInProgress) { return $false }
     $script:whfbInProgress = $true
     try {
-        $op = $null
-
         if ($OwnerHandle -ne [IntPtr]::Zero -and [Console.Window]::IsWindow($OwnerHandle)) {
-            try {
-                $op = [MiniPass.WinHelloHelper]::RequestForWindow($OwnerHandle, $Message)
-            }
-            catch {
-                $op = $null
-            }
+            $op = [MiniPass.WinHelloHelper]::RequestForWindow($OwnerHandle, $Message)
         }
-
-        if ($null -eq $op) {
+        else {
             $op = [Windows.Security.Credentials.UI.UserConsentVerifier]::RequestVerificationAsync($Message)
         }
-        
+
         $res = Invoke-WinRtAsync -AsyncOp $op -ResultType ([Windows.Security.Credentials.UI.UserConsentVerificationResult])
         return ($res -eq [Windows.Security.Credentials.UI.UserConsentVerificationResult]::Verified)
     }
-    catch { return $false }
+    catch {
+        return $false
+    }
     finally {
         $script:whfbInProgress = $false
     }
