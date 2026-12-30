@@ -45,14 +45,9 @@ public static IntPtr GetHostWindow() {
 }
 
 if (-not ('MiniPass.WinHelloInterop' -as [type])) {
-    $winRtAsm = [System.Runtime.WindowsRuntime.WindowsRuntimeSystemExtensions].Assembly.Location
-    $uiAsm = [Windows.Security.Credentials.UI.UserConsentVerifier].Assembly.Location
-
-    Add-Type -ReferencedAssemblies @($winRtAsm, $uiAsm) -TypeDefinition @'
+    Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-using Windows.Foundation;
-using Windows.Security.Credentials.UI;
 
 namespace MiniPass {
     [ComImport]
@@ -75,14 +70,21 @@ namespace MiniPass {
             [MarshalAs(UnmanagedType.Interface)] out object factory
         );
 
-        public static IAsyncOperation<UserConsentVerificationResult> RequestForWindow(IntPtr hwnd, string message) {
+        private static Guid GetAsyncOpGuid() {
+            Type t = Type.GetType(
+                "Windows.Foundation.IAsyncOperation`1[[Windows.Security.Credentials.UI.UserConsentVerificationResult, Windows.Security.Credentials.UI, ContentType=WindowsRuntime]], Windows.Foundation, ContentType=WindowsRuntime"
+            );
+            return (t != null) ? t.GUID : new Guid("88924C72-97B4-547C-A7E6-1D6523A247E9");
+        }
+
+        public static object RequestForWindow(IntPtr hwnd, string message) {
             Guid interopGuid = new Guid("39E050C3-4E74-441A-8DC0-B81104DF949C");
             object factory = null;
             try {
                 RoGetActivationFactory("Windows.Security.Credentials.UI.UserConsentVerifier", ref interopGuid, out factory);
                 var interop = (IUserConsentVerifierInterop)factory;
-                Guid asyncOpGuid = typeof(IAsyncOperation<UserConsentVerificationResult>).GUID;
-                return (IAsyncOperation<UserConsentVerificationResult>)interop.RequestVerificationForWindowAsync(hwnd, message, ref asyncOpGuid);
+                Guid asyncOpGuid = GetAsyncOpGuid();
+                return interop.RequestVerificationForWindowAsync(hwnd, message, ref asyncOpGuid);
             }
             finally {
                 if (factory != null && Marshal.IsComObject(factory)) {
