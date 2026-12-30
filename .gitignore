@@ -1,0 +1,7 @@
+*.vault
+*.s3db
+*.bak
+*.whfb
+*.pfx.b64
+certs/
+keepass.config.json
