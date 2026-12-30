@@ -92,15 +92,21 @@ namespace MiniPass {
 }
 
 function Invoke-WinRtAsync {
-    param($AsyncOp, [Type]$ResultType)
+    param(
+        $AsyncOp,
+        [Type]$ResultType,
+        [switch]$NoDoEvents
+    )
     $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
         $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethod
     })[0].MakeGenericMethod($ResultType)
     $task = $asTask.Invoke($null, @($AsyncOp))
     $asyncResult = [System.IAsyncResult]$task
     while (-not $asyncResult.AsyncWaitHandle.WaitOne(20)) {
-		[System.Windows.Forms.Application]::DoEvents()
-	}
+        if (-not $NoDoEvents) {
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+    }
     if ($task.IsFaulted) {
         throw $task.Exception.InnerException
     }
@@ -110,17 +116,21 @@ function Invoke-WinRtAsync {
 function Test-WindowsHelloAvailable {
     try {
         $op = [Windows.Security.Credentials.UI.UserConsentVerifier]::CheckAvailabilityAsync()
-        $res = Invoke-WinRtAsync -AsyncOp $op -ResultType ([Windows.Security.Credentials.UI.UserConsentVerifierAvailability])
+        $res = Invoke-WinRtAsync -AsyncOp $op -ResultType ([Windows.Security.Credentials.UI.UserConsentVerifierAvailability]) -NoDoEvents
         return ($res -eq [Windows.Security.Credentials.UI.UserConsentVerifierAvailability]::Available)
     }
     catch { return $false }
 }
+
+$script:whfbInProgress = $false
 
 function Request-WindowsHelloVerification {
     param(
         [string]$Message = "Verify your identity to unlock MiniPass Vault",
         [IntPtr]$OwnerHandle = [IntPtr]::Zero
     )
+    if ($script:whfbInProgress) { return $false }
+    $script:whfbInProgress = $true
     try {
         $op = $null
 
@@ -150,6 +160,9 @@ function Request-WindowsHelloVerification {
         return ($res -eq [Windows.Security.Credentials.UI.UserConsentVerificationResult]::Verified)
     }
     catch { return $false }
+    finally {
+        $script:whfbInProgress = $false
+    }
 }
 
 function Save-WhfbWrappedKey {
@@ -5993,7 +6006,6 @@ $copyUsernameAction = {
     }
     finally { $r.Close() }
 }
-
 
 $copyTotpAction = {
     if ($null -ne $script:selectedGroupId -and [int]$script:selectedGroupId -eq -3) { return }
