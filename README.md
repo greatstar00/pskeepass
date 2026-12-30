@@ -1,5 +1,5 @@
 
-MiniPass Vault
+MiniPass Vault v1.0.0
 
 MiniPass Vault is a portable, single-file Windows desktop password manager built with PowerShell and Windows Forms. It operates completely offline and supports both a standalone dual-encrypted binary file format (.vault) and a SQLite database backend (.s3db).
 
