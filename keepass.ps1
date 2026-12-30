@@ -45,16 +45,18 @@ public static IntPtr GetHostWindow() {
 }
 
 if (-not ('MiniPass.WinHelloInterop' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-Type -ReferencedAssemblies System.Runtime.WindowsRuntime -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 namespace MiniPass {
     [ComImport]
     [Guid("39E050C3-4E74-441A-8DC0-B81104DF949C")]
     [InterfaceType(ComInterfaceType.InterfaceIsIInspectable)]
     public interface IUserConsentVerifierInterop {
-        IntPtr RequestVerificationForWindowAsync(
+        [return: MarshalAs(UnmanagedType.IInspectable)]
+        object RequestVerificationForWindowAsync(
             IntPtr appWindow,
             [MarshalAs(UnmanagedType.HString)] string message,
             ref Guid riid
@@ -69,14 +71,12 @@ namespace MiniPass {
             [MarshalAs(UnmanagedType.Interface)] out object factory
         );
 
-        public static IntPtr RequestForWindow(IntPtr hwnd, string message) {
+        public static object RequestForWindow(IntPtr hwnd, string message) {
             Guid interopGuid = new Guid("39E050C3-4E74-441A-8DC0-B81104DF949C");
             object factory = null;
             try {
                 RoGetActivationFactory("Windows.Security.Credentials.UI.UserConsentVerifier", ref interopGuid, out factory);
                 var interop = (IUserConsentVerifierInterop)factory;
-                
-                // IID for IAsyncOperation<UserConsentVerificationResult>
                 Guid asyncOpGuid = new Guid("A440423B-544C-5281-8C12-4A429A0B6B5C");
                 return interop.RequestVerificationForWindowAsync(hwnd, message, ref asyncOpGuid);
             }
@@ -135,20 +135,11 @@ function Request-WindowsHelloVerification {
         $op = $null
 
         if ($OwnerHandle -ne [IntPtr]::Zero -and [Console.Window]::IsWindow($OwnerHandle)) {
-            $opPtr = [IntPtr]::Zero
             try {
-                $opPtr = [MiniPass.WinHelloHelper]::RequestForWindow($OwnerHandle, $Message)
-                if ($opPtr -ne [IntPtr]::Zero) {
-                    $op = [System.Runtime.InteropServices.Marshal]::GetObjectForIUnknown($opPtr)
-                }
+                $op = [MiniPass.WinHelloHelper]::RequestForWindow($OwnerHandle, $Message)
             }
             catch {
                 $op = $null
-            }
-            finally {
-                if ($opPtr -ne [IntPtr]::Zero) {
-                    [System.Runtime.InteropServices.Marshal]::Release($opPtr) | Out-Null
-                }
             }
         }
 
